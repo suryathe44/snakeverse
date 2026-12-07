@@ -1,0 +1,1 @@
+{"root":["./src/app.tsx","./src/main.tsx","./src/audio/soundengine.ts","./src/components/hubviews.tsx","./src/components/multiplayercanvas.tsx","./src/components/solocanvas.tsx","./src/engine/snakerenderer.ts"],"version":"5.9.3"}
