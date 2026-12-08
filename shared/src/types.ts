@@ -5,9 +5,24 @@ export type GameModeId =
   | 'team'
   | 'friends'
   | 'infinite'
-  | 'challenge';
+  | 'challenge'
+  | 'ranked'
+  | 'tournament';
 
 export type MultiplayerModeId = 'arena' | 'battle_royale' | 'team';
+
+export type BotDifficulty = 'easy' | 'medium' | 'hard' | 'insane';
+
+export type RankTier =
+  | 'Bronze'
+  | 'Silver'
+  | 'Gold'
+  | 'Platinum'
+  | 'Diamond'
+  | 'Master'
+  | 'Grandmaster';
+
+export type GraphicsQuality = 'high' | 'balanced' | 'low';
 
 export type MapId =
   | 'classic-grid'
@@ -34,7 +49,8 @@ export type ArenaEventType =
   | 'food_frenzy'
   | 'golden_rush'
   | 'power_surge'
-  | 'magnet_storm';
+  | 'magnet_storm'
+  | 'cyber_overdrive';
 
 export type ClassicBoardSize = 'small' | 'medium' | 'large';
 export type ClassicSpeed = 'chill' | 'normal' | 'fast' | 'hyper';
@@ -92,6 +108,8 @@ export interface SnakeState {
   name: string;
   team: TeamId;
   isBot: boolean;
+  botDifficulty?: BotDifficulty;
+  elo?: number;
   alive: boolean;
   spectating: boolean;
   score: number;
@@ -131,8 +149,11 @@ export interface RoomSettings {
   arenaSize: 'small' | 'medium' | 'large';
   maxPlayers: number;
   isPrivate: boolean;
+  isRanked?: boolean;
+  tournamentId?: string;
   allowBots: boolean;
   botCount: number;
+  botDifficulty?: BotDifficulty;
   matchDurationSec: number;
   roomName?: string;
 }
@@ -146,6 +167,8 @@ export interface RoomSummary {
   playerCount: number;
   maxPlayers: number;
   isPrivate: boolean;
+  isRanked?: boolean;
+  tournamentId?: string;
   status: 'lobby' | 'playing' | 'ended';
 }
 
@@ -156,6 +179,7 @@ export interface LeaderboardEntry {
   length: number;
   kills: number;
   team: TeamId;
+  elo?: number;
   alive: boolean;
   isBot: boolean;
 }
@@ -178,6 +202,8 @@ export interface RoomSnapshot {
   arenaWidth: number;
   arenaHeight: number;
   status: 'lobby' | 'playing' | 'ended';
+  isRanked?: boolean;
+  tournamentId?: string;
   matchEndsAt?: number;
   timeRemainingSec?: number;
   activeEvent: ArenaEventType;
@@ -219,6 +245,10 @@ export interface MatchResultSummary {
   won: boolean;
   xpEarned: number;
   coinsEarned: number;
+  eloDelta?: number;
+  newElo?: number;
+  replayId?: string;
+  tournamentId?: string;
   timestamp: number;
   unlockedAchievements?: string[];
 }
@@ -230,6 +260,10 @@ export interface PlayerProfile {
   xp: number;
   xpToNext: number;
   coins: number;
+  elo: number;
+  rankTier: RankTier;
+  rankedWins: number;
+  rankedMatches: number;
   selectedSkin: string;
   selectedTrail: string;
   selectedFoodSkin: string;
@@ -261,6 +295,8 @@ export interface GlobalLeaderboardRow {
   playerId: string;
   username: string;
   level: number;
+  elo?: number;
+  rankTier?: RankTier;
   mode: string;
   score: number;
   kills: number;
@@ -272,7 +308,7 @@ export interface ChallengeDefinition {
   id: string;
   title: string;
   description: string;
-  kind: 'daily' | 'time_trial' | 'mission' | 'weekly_tournament';
+  kind: 'daily' | 'time_trial' | 'mission' | 'weekly_tournament' | 'seasonal_event';
   mapId: MapId;
   targetScore?: number;
   targetApples?: number;
@@ -282,4 +318,103 @@ export interface ChallengeDefinition {
   xpReward: number;
   coinReward: number;
   badgeIcon: string;
+  expiresAt?: string;
+}
+
+export interface SeasonInfo {
+  id: string;
+  name: string;
+  badge: string;
+  accentColor: string;
+  xpMultiplier: number;
+  startsAt: string;
+  endsAt: string;
+  daysRemaining: number;
+}
+
+export interface ReplayFrame {
+  tick: number;
+  tOffsetMs: number;
+  snakes: Array<{
+    playerId: string;
+    name: string;
+    team: TeamId;
+    angle: number;
+    score: number;
+    kills: number;
+    boosting: boolean;
+    shieldCharges: number;
+    invisibleUntil: number;
+    customization: SnakeCustomization;
+    segments: Vec2[];
+  }>;
+  foods: Array<{
+    id: string;
+    x: number;
+    y: number;
+    value: number;
+    radius: number;
+    color: string;
+    kind: FoodItem['kind'];
+    powerUp?: PowerUpType;
+  }>;
+  safeZone?: SafeZoneState;
+  teamScores?: { red: number; blue: number };
+  activeEvent: ArenaEventType;
+}
+
+export interface MatchReplayMeta {
+  replayId: string;
+  roomId: string;
+  mode: MultiplayerModeId;
+  mapId: MapId;
+  isRanked?: boolean;
+  tournamentId?: string;
+  arenaWidth: number;
+  arenaHeight: number;
+  durationSec: number;
+  recordedAt: string;
+  winnerName?: string;
+  playerNames: string[];
+  frameCount: number;
+}
+
+export interface MatchReplay extends MatchReplayMeta {
+  obstacles: Obstacle[];
+  frames: ReplayFrame[];
+}
+
+export interface TournamentEntry {
+  playerId: string;
+  username: string;
+  elo: number;
+  points: number;
+  wins: number;
+  matchesPlayed: number;
+  bestScore: number;
+  totalKills: number;
+}
+
+export interface GlobalTournament {
+  id: string;
+  title: string;
+  description: string;
+  mode: MultiplayerModeId;
+  mapId: MapId;
+  status: 'active' | 'upcoming' | 'completed';
+  startsAt: string;
+  endsAt: string;
+  prizeCoins: number;
+  prizeXp: number;
+  maxPlayers: number;
+  entries: TournamentEntry[];
+}
+
+export interface RankedQueueStatus {
+  queued: boolean;
+  mode: MultiplayerModeId;
+  queueSize: number;
+  waitSec: number;
+  elo: number;
+  eloWindow: number;
 }

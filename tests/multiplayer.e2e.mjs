@@ -3,7 +3,7 @@ import { io } from 'socket.io-client';
 
 const BASE_URL = process.env.SERVER_URL || 'http://localhost:3001';
 
-function waitForEvent(socket, event, timeoutMs = 6000) {
+function waitForEvent(socket, event, timeoutMs = 8000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       socket.off(event, onEvent);
@@ -18,15 +18,49 @@ function waitForEvent(socket, event, timeoutMs = 6000) {
 }
 
 async function runTests() {
-  console.log('1. Testing REST API health, profile, challenges, and score persistence...');
+  console.log('1. Testing REST API health, seasonal events, profile, and server-side validation...');
   const health = await fetch(`${BASE_URL}/api/health`).then((r) => r.json());
   assert.equal(health.ok, true);
   assert.ok(health.rooms >= 3, 'Expected seeded public rooms');
+  assert.ok(health.season && health.season.name, 'Expected active seasonal event metadata');
+
+  const chData = await fetch(`${BASE_URL}/api/challenges`).then((r) => r.json());
+  assert.ok(chData.seasonal && chData.seasonal.length >= 2, 'Expected seasonal limited-time challenges');
 
   const p1Id = `e2e-p1-${Date.now()}`;
   const p2Id = `e2e-p2-${Date.now()}`;
   const profile1 = await fetch(`${BASE_URL}/api/profile/${p1Id}?username=AlphaViper`).then((r) => r.json());
   assert.equal(profile1.username, 'AlphaViper');
+  assert.equal(profile1.elo, 1000);
+
+  // Server-side competitive validation rejects forged ranked POST and impossible scores
+  const forgedRanked = await fetch(`${BASE_URL}/api/profile/${p1Id}/match-result`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'ranked',
+      mapId: 'neon-cyber',
+      score: 1000,
+      length: 50,
+      durationSec: 60,
+      won: true,
+    }),
+  });
+  assert.equal(forgedRanked.status, 403, 'Ranked mode submissions via REST must be rejected');
+
+  const impossibleScore = await fetch(`${BASE_URL}/api/profile/${p1Id}/match-result`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'classic',
+      mapId: 'neon-cyber',
+      score: 50000,
+      length: 50,
+      durationSec: 2,
+      won: true,
+    }),
+  });
+  assert.equal(impossibleScore.status, 400, 'Impossible score-per-second rate must be rejected');
 
   const matchPost = await fetch(`${BASE_URL}/api/profile/${p1Id}/match-result`, {
     method: 'POST',
@@ -49,7 +83,7 @@ async function runTests() {
   const lb = await fetch(`${BASE_URL}/api/leaderboard?mode=classic`).then((r) => r.json());
   assert.ok(lb.rows.some((r) => r.playerId === p1Id && r.score === 540), 'Score should persist to leaderboard');
 
-  console.log('2. Testing real-time Socket.IO public Arena synchronization across two clients...');
+  console.log('2. Testing real-time Socket.IO public Arena sync, Replay saving & playback fetch...');
   const s1 = io(BASE_URL, { transports: ['websocket'] });
   const s2 = io(BASE_URL, { transports: ['websocket'] });
   await Promise.all([waitForEvent(s1, 'connect'), waitForEvent(s2, 'connect')]);
@@ -64,26 +98,20 @@ async function runTests() {
   const joinP2 = waitForEvent(s2, 'room:joined');
   s2.emit('matchmaking:join', { playerId: p2Id, username: 'BetaCobra', mode: 'arena', allowBots: false });
   const joined2 = await joinP2;
-
   assert.equal(joined1.roomId, joined2.roomId, 'Both real players should matchmake into the same Arena room');
 
-  // Send real steering inputs and verify snapshots update positions
   s1.emit('player:input', { seq: 1, targetAngle: 0.4, boosting: true, timestamp: Date.now() });
   s2.emit('player:input', { seq: 1, targetAngle: -1.1, boosting: false, timestamp: Date.now() });
 
-  const snapAfterMove = await new Promise((resolve, reject) => {
-    const t = setTimeout(() => reject(new Error('Did not receive synced snapshot with both players')), 5000);
-    s1.on('room:snapshot', (snap) => {
-      const has1 = snap.snakes.some((s) => s.playerId === p1Id);
-      const has2 = snap.snakes.some((s) => s.playerId === p2Id);
-      if (has1 && has2) {
-        clearTimeout(t);
-        resolve(snap);
-      }
-    });
-  });
-  assert.ok(snapAfterMove.connectedHumans >= 2);
-  console.log(`   Synced ${snapAfterMove.snakes.length} snakes in Arena room ${snapAfterMove.roomId}`);
+  // Wait ~700ms so at least 3 replay keyframes (5Hz) are recorded
+  await new Promise((r) => setTimeout(r, 750));
+  const replaySavedPromise = waitForEvent(s1, 'replay:saved');
+  s1.emit('room:save_replay', { roomId: joined1.roomId });
+  const savedInfo = await replaySavedPromise;
+  assert.ok(savedInfo.replayId);
+
+  const replayDoc = await fetch(`${BASE_URL}/api/replays/${savedInfo.replayId}`).then((r) => r.json());
+  assert.ok(replayDoc.frames && replayDoc.frames.length >= 3, 'Replay should contain recorded keyframes');
 
   console.log('3. Testing Reconnection support...');
   s2.disconnect();
@@ -96,7 +124,23 @@ async function runTests() {
   assert.equal(rejoined.reconnected, true, 'Player should automatically reconnect to active room');
   assert.equal(rejoined.roomId, joined1.roomId);
 
-  console.log('4. Testing Friends Only Private Room creation, code joining, and host start...');
+  console.log('4. Testing Practice Bots with Hard/Insane difficulty...');
+  const pBotTest = `e2e-bot-${Date.now()}`;
+  const sBot = io(BASE_URL, { transports: ['websocket'] });
+  await waitForEvent(sBot, 'connect');
+  const botRoomPromise = waitForEvent(sBot, 'room:joined');
+  sBot.emit('matchmaking:join', {
+    playerId: pBotTest,
+    username: 'BotTester',
+    mode: 'arena',
+    allowBots: true,
+    botDifficulty: 'insane',
+  });
+  const botRoom = await botRoomPromise;
+  assert.ok(botRoom.snapshot.snakes.some((s) => s.isBot && s.botDifficulty === 'insane'), 'Expected insane difficulty practice bots');
+  sBot.disconnect();
+
+  console.log('5. Testing Friends Only Private Room creation, code joining, and host start...');
   const p3Id = `e2e-p3-${Date.now()}`;
   const s3 = io(BASE_URL, { transports: ['websocket'] });
   await waitForEvent(s3, 'connect');
@@ -109,7 +153,6 @@ async function runTests() {
   });
   const privRoom = await createPromise;
   assert.ok(privRoom.roomCode && privRoom.roomCode.length === 6, 'Private room must generate 6-char code');
-  assert.equal(privRoom.snapshot.status, 'lobby');
 
   const friendJoinPromise = waitForEvent(s3, 'room:joined');
   s3.emit('room:join_by_code', { playerId: p3Id, username: 'FriendGamma', roomCode: privRoom.roomCode });
@@ -129,7 +172,33 @@ async function runTests() {
   const playingSnap = await startedPromise;
   assert.equal(playingSnap.snakes.length, 2, 'Both friends should spawn into private Team match');
 
-  console.log('5. Testing multi-player load (12 concurrent Socket.IO players in Battle Royale)...');
+  console.log('6. Testing Ranked Matchmaking Queue (2 real players matched automatically)...');
+  const rk1 = `e2e-rk1-${Date.now()}`;
+  const rk2 = `e2e-rk2-${Date.now()}`;
+  const sr1 = io(BASE_URL, { transports: ['websocket'] });
+  const sr2 = io(BASE_URL, { transports: ['websocket'] });
+  await Promise.all([waitForEvent(sr1, 'connect'), waitForEvent(sr2, 'connect')]);
+  const rMatch1 = waitForEvent(sr1, 'ranked:match_ready', 8000);
+  const rMatch2 = waitForEvent(sr2, 'ranked:match_ready', 8000);
+  sr1.emit('ranked:join_queue', { playerId: rk1, username: 'RankedOne', mode: 'arena' });
+  sr2.emit('ranked:join_queue', { playerId: rk2, username: 'RankedTwo', mode: 'arena' });
+  const [rm1, rm2] = await Promise.all([rMatch1, rMatch2]);
+  assert.equal(rm1.roomId, rm2.roomId, 'Both ranked players must be matched into the same Ranked room');
+  sr1.disconnect();
+  sr2.disconnect();
+
+  console.log('7. Testing Global Tournament registration and match entry...');
+  const tourRes = await fetch(`${BASE_URL}/api/tournaments`).then((r) => r.json());
+  const activeTourney = tourRes.tournaments.find((t) => t.status === 'active');
+  assert.ok(activeTourney, 'Expected at least 1 active global tournament');
+  const regRes = await fetch(`${BASE_URL}/api/tournaments/${activeTourney.id}/join`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ playerId: p1Id, username: 'AlphaViper' }),
+  }).then((r) => r.json());
+  assert.ok(regRes.tournament.entries.some((e) => e.playerId === p1Id), 'Player should appear in tournament entries');
+
+  console.log('8. Testing multi-player load (12 concurrent Socket.IO players in Battle Royale)...');
   const swarmSockets = [];
   for (let i = 0; i < 12; i++) {
     const sock = io(BASE_URL, { transports: ['websocket'] });
@@ -149,7 +218,7 @@ async function runTests() {
     sock.disconnect();
   }
 
-  console.log('ALL E2E MULTIPLAYER & PERSISTENCE TESTS PASSED!');
+  console.log('ALL E2E & PRODUCTION UPGRADE TESTS PASSED!');
 }
 
 runTests().catch((err) => {

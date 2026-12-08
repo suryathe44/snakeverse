@@ -3,7 +3,10 @@ import {
   MAP_THEMES,
   SNAKE_SKINS,
   SNAKE_TRAILS,
+  lerpAngle,
+  normalizeAngle,
   type FoodItem,
+  type GraphicsQuality,
   type MapId,
   type Obstacle,
   type SafeZoneState,
@@ -23,6 +26,16 @@ export interface Particle {
   maxLife: number;
 }
 
+export interface Shockwave {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  color: string;
+  life: number;
+  maxLife: number;
+}
+
 export interface FloatingText {
   x: number;
   y: number;
@@ -34,6 +47,7 @@ export interface FloatingText {
 
 export class ParticleSystem {
   public particles: Particle[] = [];
+  public shockwaves: Shockwave[] = [];
   public texts: FloatingText[] = [];
   private ambientSeeds: Array<{ x: number; y: number; r: number; speed: number; phase: number }> = [];
 
@@ -49,8 +63,9 @@ export class ParticleSystem {
     }
   }
 
-  public spawnBurst(x: number, y: number, color: string, count = 18, speed = 180): void {
-    for (let i = 0; i < count; i++) {
+  public spawnBurst(x: number, y: number, color: string, count = 18, speed = 180, quality: GraphicsQuality = 'high'): void {
+    const actualCount = quality === 'low' ? Math.max(4, Math.floor(count * 0.35)) : quality === 'balanced' ? Math.floor(count * 0.7) : count;
+    for (let i = 0; i < actualCount; i++) {
       const ang = Math.random() * Math.PI * 2;
       const spd = (0.3 + Math.random() * 0.9) * speed;
       this.particles.push({
@@ -67,7 +82,20 @@ export class ParticleSystem {
     }
   }
 
-  public spawnTrail(x: number, y: number, trailId: string): void {
+  public spawnShockwave(x: number, y: number, color: string, maxRadius = 80): void {
+    this.shockwaves.push({
+      x,
+      y,
+      radius: 8,
+      maxRadius,
+      color,
+      life: 0.42,
+      maxLife: 0.42,
+    });
+  }
+
+  public spawnTrail(x: number, y: number, trailId: string, quality: GraphicsQuality = 'high'): void {
+    if (quality === 'low') return;
     const def = SNAKE_TRAILS.find((t) => t.id === trailId);
     if (!def || def.style === 'none') return;
     let color = def.color;
@@ -103,6 +131,13 @@ export class ParticleSystem {
       p.alpha = Math.max(0, p.life / p.maxLife);
       if (p.life <= 0) this.particles.splice(i, 1);
     }
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const sw = this.shockwaves[i];
+      sw.life -= dt;
+      const t = 1 - Math.max(0, sw.life / sw.maxLife);
+      sw.radius = 8 + (sw.maxRadius - 8) * t;
+      if (sw.life <= 0) this.shockwaves.splice(i, 1);
+    }
     for (let i = this.texts.length - 1; i >= 0; i--) {
       const t = this.texts[i];
       t.y -= 36 * dt;
@@ -117,7 +152,9 @@ export class ParticleSystem {
     width: number,
     height: number,
     nowSec: number,
+    quality: GraphicsQuality = 'high',
   ): void {
+    if (quality === 'low') return;
     const theme = MAP_THEMES[mapId];
     if (theme.ambientStyle === 'none') return;
 
@@ -132,8 +169,10 @@ export class ParticleSystem {
     }
 
     ctx.save();
-    for (const s of this.ambientSeeds) {
-      let px = ((s.x + nowSec * s.speed * 0.25) % 1) * width;
+    const step = quality === 'balanced' ? 2 : 1;
+    for (let i = 0; i < this.ambientSeeds.length; i += step) {
+      const s = this.ambientSeeds[i];
+      const px = ((s.x + nowSec * s.speed * 0.25) % 1) * width;
       let py = ((s.y + nowSec * s.speed * (theme.ambientStyle === 'embers' ? -0.8 : 0.6)) % 1) * height;
       if (py < 0) py += height;
       const pulse = 0.45 + 0.55 * Math.sin(nowSec * 2.5 + s.phase);
@@ -146,13 +185,31 @@ export class ParticleSystem {
     ctx.restore();
   }
 
-  public drawWorldParticles(ctx: CanvasRenderingContext2D): void {
+  public drawWorldParticles(ctx: CanvasRenderingContext2D, quality: GraphicsQuality = 'high'): void {
+    const useGlow = quality === 'high';
+    for (const sw of this.shockwaves) {
+      ctx.save();
+      ctx.globalAlpha = Math.max(0, sw.life / sw.maxLife) * 0.85;
+      ctx.strokeStyle = sw.color;
+      ctx.lineWidth = 3;
+      if (useGlow) {
+        ctx.shadowColor = sw.color;
+        ctx.shadowBlur = 12;
+      }
+      ctx.beginPath();
+      ctx.arc(sw.x, sw.y, sw.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     for (const p of this.particles) {
       ctx.save();
       ctx.globalAlpha = p.alpha;
       ctx.fillStyle = p.color;
-      ctx.shadowColor = p.color;
-      ctx.shadowBlur = 8;
+      if (useGlow) {
+        ctx.shadowColor = p.color;
+        ctx.shadowBlur = 8;
+      }
       ctx.beginPath();
       ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
       ctx.fill();
@@ -165,8 +222,10 @@ export class ParticleSystem {
       ctx.font = '700 15px Orbitron, sans-serif';
       ctx.textAlign = 'center';
       ctx.fillStyle = t.color;
-      ctx.shadowColor = 'rgba(0,0,0,0.85)';
-      ctx.shadowBlur = 6;
+      if (useGlow) {
+        ctx.shadowColor = 'rgba(0,0,0,0.85)';
+        ctx.shadowBlur = 6;
+      }
       ctx.fillText(t.text, t.x, t.y);
       ctx.restore();
     }
@@ -183,6 +242,7 @@ export function drawArenaGridAndBorders(
   viewW: number,
   viewH: number,
   gridStep = 60,
+  quality: GraphicsQuality = 'high',
 ): void {
   const theme = MAP_THEMES[mapId];
   ctx.fillStyle = theme.bgPrimary;
@@ -191,14 +251,17 @@ export function drawArenaGridAndBorders(
   ctx.save();
   ctx.translate(-camX, -camY);
 
-  // Arena interior surface
-  const grad = ctx.createRadialGradient(arenaW / 2, arenaH / 2, 100, arenaW / 2, arenaH / 2, Math.max(arenaW, arenaH) * 0.65);
-  grad.addColorStop(0, theme.bgSecondary);
-  grad.addColorStop(1, theme.bgPrimary);
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, arenaW, arenaH);
+  if (quality === 'low') {
+    ctx.fillStyle = theme.bgSecondary;
+    ctx.fillRect(0, 0, arenaW, arenaH);
+  } else {
+    const grad = ctx.createRadialGradient(arenaW / 2, arenaH / 2, 100, arenaW / 2, arenaH / 2, Math.max(arenaW, arenaH) * 0.65);
+    grad.addColorStop(0, theme.bgSecondary);
+    grad.addColorStop(1, theme.bgPrimary);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, arenaW, arenaH);
+  }
 
-  // Grid lines in visible viewport
   const startX = Math.max(0, Math.floor(camX / gridStep) * gridStep);
   const endX = Math.min(arenaW, camX + viewW + gridStep);
   const startY = Math.max(0, Math.floor(camY / gridStep) * gridStep);
@@ -217,11 +280,12 @@ export function drawArenaGridAndBorders(
   }
   ctx.stroke();
 
-  // Glowing outer arena boundary
   ctx.strokeStyle = theme.borderColor;
   ctx.lineWidth = 6;
-  ctx.shadowColor = theme.borderGlow;
-  ctx.shadowBlur = 18;
+  if (quality !== 'low') {
+    ctx.shadowColor = theme.borderGlow;
+    ctx.shadowBlur = 18;
+  }
   ctx.strokeRect(0, 0, arenaW, arenaH);
   ctx.restore();
 }
@@ -231,16 +295,19 @@ export function drawObstacles(
   obstacles: Obstacle[],
   mapId: MapId,
   nowSec: number,
+  quality: GraphicsQuality = 'high',
 ): void {
   const theme = MAP_THEMES[mapId];
   for (const obs of obstacles) {
-    const pulse = 0.75 + 0.25 * Math.sin(nowSec * 3 + (obs.pulsePhase || 0));
+    const pulse = quality === 'low' ? 1 : 0.75 + 0.25 * Math.sin(nowSec * 3 + (obs.pulsePhase || 0));
     ctx.save();
     ctx.fillStyle = theme.obstacleColor;
     ctx.strokeStyle = theme.accentColor;
     ctx.lineWidth = 2;
-    ctx.shadowColor = theme.obstacleGlow;
-    ctx.shadowBlur = 14 * pulse;
+    if (quality === 'high') {
+      ctx.shadowColor = theme.obstacleGlow;
+      ctx.shadowBlur = 14 * pulse;
+    }
 
     const r = obs.kind === 'asteroid' || obs.kind === 'candy' ? Math.min(20, obs.w * 0.28) : 10;
     ctx.beginPath();
@@ -248,12 +315,13 @@ export function drawObstacles(
     ctx.fill();
     ctx.stroke();
 
-    // Inner highlight
-    ctx.globalAlpha = 0.24 * pulse;
-    ctx.fillStyle = theme.accentColor;
-    ctx.beginPath();
-    ctx.roundRect(obs.x + 8, obs.y + 8, Math.max(4, obs.w - 16), Math.max(4, obs.h - 16), Math.max(4, r - 4));
-    ctx.fill();
+    if (quality !== 'low') {
+      ctx.globalAlpha = 0.24 * pulse;
+      ctx.fillStyle = theme.accentColor;
+      ctx.beginPath();
+      ctx.roundRect(obs.x + 8, obs.y + 8, Math.max(4, obs.w - 16), Math.max(4, obs.h - 16), Math.max(4, r - 4));
+      ctx.fill();
+    }
     ctx.restore();
   }
 }
@@ -266,14 +334,12 @@ export function drawSafeZone(
   nowSec: number,
 ): void {
   ctx.save();
-  // Storm dim outside safe circle using even-odd fill
   ctx.fillStyle = 'rgba(220, 38, 38, 0.16)';
   ctx.beginPath();
   ctx.rect(0, 0, arenaW, arenaH);
   ctx.arc(safeZone.centerX, safeZone.centerY, safeZone.currentRadius, 0, Math.PI * 2, true);
   ctx.fill('evenodd');
 
-  // Target next zone dashed preview
   ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
   ctx.lineWidth = 2;
   ctx.setLineDash([12, 10]);
@@ -281,7 +347,6 @@ export function drawSafeZone(
   ctx.arc(safeZone.centerX, safeZone.centerY, safeZone.targetRadius, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Active safe ring
   ctx.setLineDash([]);
   ctx.strokeStyle = '#ff3b5c';
   ctx.lineWidth = 5;
@@ -298,19 +363,21 @@ export function drawFoodItem(
   food: FoodItem,
   foodSkinId: string,
   nowSec: number,
+  quality: GraphicsQuality = 'high',
 ): void {
   const skin = FOOD_SKINS.find((f) => f.id === foodSkinId) || FOOD_SKINS[0];
-  const pulse = 1 + 0.15 * Math.sin(nowSec * 5 + food.x * 0.03);
+  const pulse = quality === 'low' ? 1 : 1 + 0.15 * Math.sin(nowSec * 5 + food.x * 0.03);
   const rad = food.radius * pulse;
 
   ctx.save();
   ctx.translate(food.x, food.y);
-  ctx.shadowColor = food.color;
-  ctx.shadowBlur = food.kind === 'normal' ? 10 : 18;
+  if (quality === 'high') {
+    ctx.shadowColor = food.color;
+    ctx.shadowBlur = food.kind === 'normal' ? 10 : 18;
+  }
   ctx.fillStyle = food.color;
 
   if (food.powerUp && food.powerUp !== 'golden_apple') {
-    // Power-up diamond badge
     ctx.rotate(nowSec * 2.2);
     ctx.beginPath();
     ctx.moveTo(0, -rad * 1.25);
@@ -357,7 +424,6 @@ export function drawFoodItem(
     ctx.beginPath();
     ctx.arc(0, 1, rad, 0, Math.PI * 2);
     ctx.fill();
-    // Stem + leaf
     ctx.strokeStyle = '#854d0e';
     ctx.lineWidth = 2;
     ctx.beginPath();
@@ -381,10 +447,12 @@ export function drawFoodItem(
     ctx.beginPath();
     ctx.arc(0, 0, rad, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = 'rgba(255,255,255,0.55)';
-    ctx.beginPath();
-    ctx.arc(-rad * 0.3, -rad * 0.3, rad * 0.3, 0, Math.PI * 2);
-    ctx.fill();
+    if (quality !== 'low') {
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.beginPath();
+      ctx.arc(-rad * 0.3, -rad * 0.3, rad * 0.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   ctx.restore();
@@ -396,6 +464,7 @@ export function drawSnake(
   isSelf: boolean,
   nowMs: number,
   headRadius = 13,
+  quality: GraphicsQuality = 'high',
 ): void {
   if (!snake.alive || snake.segments.length === 0) return;
 
@@ -428,13 +497,13 @@ export function drawSnake(
     ctx.globalAlpha = 0.62;
   }
 
-  // Draw body from tail to head so head overlaps cleanly
   const total = snake.segments.length;
+  const useGlow = quality === 'high';
   for (let i = total - 1; i >= 1; i--) {
     const seg = snake.segments[i];
     const progress = i / total;
     const taper = 1 - progress * 0.42;
-    const wave = Math.sin(nowMs * 0.01 - i * 0.45) * (snake.boosting ? 1.5 : 0.6);
+    const wave = quality === 'low' ? 0 : Math.sin(nowMs * 0.01 - i * 0.45) * (snake.boosting ? 1.5 : 0.6);
     const radius = Math.max(5, headRadius * 0.88 * taper + wave);
 
     const isEven = i % 2 === 0;
@@ -445,7 +514,7 @@ export function drawSnake(
     }
 
     ctx.fillStyle = fill;
-    if (snake.boosting || i < 4) {
+    if (useGlow && (snake.boosting || i < 4)) {
       ctx.shadowColor = glow;
       ctx.shadowBlur = snake.boosting ? 16 : 8;
     } else {
@@ -460,7 +529,7 @@ export function drawSnake(
       ctx.fill();
     }
 
-    if (skinDef.pattern === 'cyber' && i % 3 === 0) {
+    if (quality !== 'low' && skinDef.pattern === 'cyber' && i % 3 === 0) {
       ctx.fillStyle = 'rgba(255,255,255,0.45)';
       ctx.beginPath();
       ctx.arc(seg.x, seg.y, radius * 0.34, 0, Math.PI * 2);
@@ -468,10 +537,13 @@ export function drawSnake(
     }
   }
 
-  // Head
   const head = snake.segments[0];
-  ctx.shadowColor = glow;
-  ctx.shadowBlur = snake.boosting ? 22 : 12;
+  if (useGlow) {
+    ctx.shadowColor = glow;
+    ctx.shadowBlur = snake.boosting ? 22 : 12;
+  } else {
+    ctx.shadowBlur = 0;
+  }
   ctx.fillStyle = primary;
   if (skinDef.pattern === 'pixel') {
     ctx.fillRect(head.x - headRadius, head.y - headRadius, headRadius * 2, headRadius * 2);
@@ -481,7 +553,6 @@ export function drawSnake(
     ctx.fill();
   }
 
-  // Animated eyes
   const eyeForward = headRadius * 0.42;
   const eyeSpread = headRadius * 0.52;
   const cos = Math.cos(snake.angle);
@@ -515,25 +586,28 @@ export function drawSnake(
     }
   }
 
-  // Shield aura
   if (snake.shieldCharges > 0) {
     ctx.strokeStyle = '#4ade80';
     ctx.lineWidth = 2.6;
-    ctx.shadowColor = '#4ade80';
-    ctx.shadowBlur = 14;
+    if (useGlow) {
+      ctx.shadowColor = '#4ade80';
+      ctx.shadowBlur = 14;
+    }
     ctx.beginPath();
     ctx.arc(head.x, head.y, headRadius + 9 + Math.sin(nowMs * 0.01) * 2, 0, Math.PI * 2);
     ctx.stroke();
   }
 
-  // Nameplate
   if (!isInvisible || isSelf) {
-    ctx.shadowBlur = 4;
-    ctx.shadowColor = 'rgba(0,0,0,0.9)';
+    if (useGlow) {
+      ctx.shadowBlur = 4;
+      ctx.shadowColor = 'rgba(0,0,0,0.9)';
+    }
     ctx.font = '600 12px Space Grotesk, sans-serif';
     ctx.textAlign = 'center';
     ctx.fillStyle = isSelf ? '#00f5d4' : '#f8fafc';
-    ctx.fillText(`${snake.name} (${snake.score})`, head.x, head.y - headRadius - 12);
+    const eloTag = snake.elo && !snake.isBot ? ` [${snake.elo}]` : '';
+    ctx.fillText(`${snake.name}${eloTag} (${snake.score})`, head.x, head.y - headRadius - 12);
   }
 
   ctx.restore();
@@ -549,7 +623,7 @@ export function drawMinimap(
   selfId: string,
   safeZone?: SafeZoneState,
 ): void {
-  const size = viewW < 640 ? 96 : 132;
+  const size = viewW < 640 ? 92 : 132;
   const pad = 16;
   const x0 = viewW - size - pad;
   const y0 = viewH - size - pad;
@@ -606,4 +680,9 @@ export function interpolateSnakeSegments(prev: Vec2[], next: Vec2[], t: number):
     out.push(next[i]);
   }
   return out;
+}
+
+export function interpolateAngleSmooth(prevAngle: number, nextAngle: number, t: number): number {
+  const diff = normalizeAngle(nextAngle - prevAngle);
+  return lerpAngle(prevAngle, prevAngle + diff, Math.abs(diff) * t);
 }

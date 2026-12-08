@@ -1,19 +1,22 @@
 import {
   clamp,
+  computeMultiplayerEloDeltas,
   distanceSq,
   generateArenaObstacles,
   lerpAngle,
   normalizeAngle,
-  type ActivePowerUp,
   type ArenaEventType,
+  type BotDifficulty,
   type FoodItem,
   type KillFeedItem,
   type LeaderboardEntry,
   type MapId,
+  type MatchReplay,
   type MultiplayerModeId,
   type Obstacle,
   type PlayerInputPacket,
   type PowerUpType,
+  type ReplayFrame,
   type RoomSettings,
   type RoomSnapshot,
   type RoomSummary,
@@ -68,9 +71,14 @@ export interface MatchEndCallbackPayload {
   roomId: string;
   mode: MultiplayerModeId;
   mapId: MapId;
+  isRanked?: boolean;
+  tournamentId?: string;
+  replay?: MatchReplay;
   snakes: Array<{
     playerId: string;
     name: string;
+    elo: number;
+    eloDelta?: number;
     score: number;
     length: number;
     kills: number;
@@ -108,12 +116,12 @@ export class GameRoom {
   private winnerTeam?: TeamId;
   private winnerPlayerId?: string;
   private winnerName?: string;
-  private aliveEliminationOrder: string[] = [];
   private spectators = new Set<string>();
   private intervalHandle?: NodeJS.Timeout;
   private idCounter = 0;
   private lastBoostDropTick = 0;
   private matchEndedReported = false;
+  private replayFrames: ReplayFrame[] = [];
 
   private readonly onBroadcast: (roomId: string, snapshot: RoomSnapshot) => void;
   private readonly onMatchEnd: (payload: MatchEndCallbackPayload) => void;
@@ -129,10 +137,17 @@ export class GameRoom {
     this.roomId = roomId;
     this.roomCode = roomCode;
     this.hostPlayerId = hostPlayerId;
-    this.settings = settings;
-    this.mode = settings.subMode ?? (settings.mode === 'friends' ? 'arena' : (settings.mode as MultiplayerModeId));
-    this.mapId = settings.mapId;
-    const dims = ARENA_DIMENSIONS[settings.arenaSize || 'medium'];
+    this.settings = {
+      ...settings,
+      // Competitive Ranked / Tournament rooms strictly disallow bots
+      allowBots: settings.isRanked || settings.tournamentId ? false : settings.allowBots,
+    };
+    this.mode = this.settings.subMode ?? (this.settings.mode === 'friends' ? 'arena' : (this.settings.mode as MultiplayerModeId));
+    if (this.settings.mode === 'ranked' || this.settings.mode === 'tournament') {
+      this.mode = this.settings.subMode ?? 'arena';
+    }
+    this.mapId = this.settings.mapId;
+    const dims = ARENA_DIMENSIONS[this.settings.arenaSize || 'medium'];
     this.arenaWidth = dims.w;
     this.arenaHeight = dims.h;
     this.onBroadcast = onBroadcast;
@@ -170,14 +185,31 @@ export class GameRoom {
     this.winnerPlayerId = undefined;
     this.winnerName = undefined;
     this.teamScores = { red: 0, blue: 0 };
-    this.aliveEliminationOrder = [];
     this.killFeed = [];
     this.foods.clear();
+    this.replayFrames = [];
     this.activeEvent = 'none';
-    this.nextEventAt = now + 28000;
+    this.nextEventAt = now + 26000;
 
-    if (this.mode === 'team') {
+    if (this.settings.isRanked || this.settings.tournamentId) {
+      this.matchEndsAt = now + (this.settings.matchDurationSec || 120) * 1000;
+      if (this.mode === 'battle_royale') {
+        const initialRadius = Math.hypot(this.arenaWidth / 2, this.arenaHeight / 2) * 0.96;
+        this.safeZone = {
+          centerX: this.arenaWidth / 2,
+          centerY: this.arenaHeight / 2,
+          currentRadius: initialRadius,
+          targetRadius: initialRadius * 0.72,
+          initialRadius,
+          shrinkPhase: 1,
+          nextShrinkAt: now + 15000,
+        };
+      } else {
+        this.safeZone = undefined;
+      }
+    } else if (this.mode === 'team') {
       this.matchEndsAt = now + (this.settings.matchDurationSec || 180) * 1000;
+      this.safeZone = undefined;
     } else if (this.mode === 'battle_royale') {
       this.matchEndsAt = now + 300000;
       const initialRadius = Math.hypot(this.arenaWidth / 2, this.arenaHeight / 2) * 0.96;
@@ -195,19 +227,20 @@ export class GameRoom {
       this.safeZone = undefined;
     }
 
-    // Respawn all connected snakes cleanly for match start
     for (const snake of this.snakes.values()) {
+      snake.score = 0;
+      snake.kills = 0;
+      snake.foodEaten = 0;
       if (!snake.spectating) {
         this.resetSnakeForSpawn(snake, now);
       }
     }
 
-    // Optional practice bots ONLY when explicitly enabled
-    if (this.settings.allowBots && this.settings.botCount > 0) {
+    if (this.settings.allowBots && this.settings.botCount > 0 && !this.settings.isRanked && !this.settings.tournamentId) {
       const existingBots = Array.from(this.snakes.values()).filter((s) => s.isBot).length;
       const needed = Math.max(0, Math.min(20, this.settings.botCount) - existingBots);
       for (let i = 0; i < needed; i++) {
-        this.spawnBot(i + 1);
+        this.spawnBot(i + 1, this.settings.botDifficulty || 'medium');
       }
     }
 
@@ -215,13 +248,14 @@ export class GameRoom {
     this.startLoop();
   }
 
-  private spawnBot(index: number): void {
+  private spawnBot(index: number, difficulty: BotDifficulty): void {
     const botId = `bot-${this.roomId}-${index}-${Math.random().toString(36).slice(2, 6)}`;
     const names = ['NeonViper', 'ApexCobra', 'CyberMamba', 'FrostFang', 'MagmaWyrm', 'PulsePython', 'SolarBoa', 'VoidAdder'];
     const skins = ['cyber-neon', 'emerald-viper', 'magma-dragon', 'frost-serpent', 'galaxy-wyrm', 'candy-twist'];
+    const tag = difficulty === 'insane' ? '★' : difficulty === 'hard' ? '⚡' : '';
     this.addOrReconnectPlayer(
       botId,
-      `${names[index % names.length]}_${index}`,
+      `${tag}${names[index % names.length]}_${index}`.slice(0, 18),
       {
         skinId: skins[index % skins.length],
         trailId: 'neon-pulse',
@@ -230,6 +264,9 @@ export class GameRoom {
       undefined,
       true,
       false,
+      undefined,
+      1000,
+      difficulty,
     );
   }
 
@@ -321,6 +358,8 @@ export class GameRoom {
     isBot = false,
     spectateOnly = false,
     requestedTeam?: TeamId,
+    elo = 1000,
+    botDifficulty?: BotDifficulty,
   ): InternalSnake | null {
     const existing = this.snakes.get(playerId);
     const now = Date.now();
@@ -329,10 +368,11 @@ export class GameRoom {
       existing.disconnectedAt = undefined;
       existing.name = name.slice(0, 18) || existing.name;
       existing.customization = customization;
+      existing.elo = elo;
       if (spectateOnly) {
         existing.spectating = true;
         existing.alive = false;
-      } else if (!existing.alive && this.mode === 'arena' && this.status === 'playing') {
+      } else if (!existing.alive && this.mode === 'arena' && this.status === 'playing' && !this.settings.isRanked) {
         existing.score = Math.floor(existing.score * 0.25);
         this.resetSnakeForSpawn(existing, now);
       }
@@ -358,6 +398,8 @@ export class GameRoom {
       name: name.slice(0, 18) || 'Viper',
       team,
       isBot,
+      botDifficulty,
+      elo,
       socketId,
       alive: !spectateOnly && this.status === 'playing',
       spectating: spectateOnly,
@@ -402,7 +444,7 @@ export class GameRoom {
   public respawnPlayer(playerId: string): boolean {
     const snake = this.snakes.get(playerId);
     if (!snake || this.status !== 'playing') return false;
-    if (this.mode === 'battle_royale') return false; // BR has no respawn
+    if (this.mode === 'battle_royale' || this.settings.isRanked) return false;
     snake.score = Math.floor(snake.score * 0.35);
     this.resetSnakeForSpawn(snake, Date.now());
     return true;
@@ -437,10 +479,14 @@ export class GameRoom {
 
   public handleInput(playerId: string, packet: PlayerInputPacket): void {
     const snake = this.snakes.get(playerId);
-    if (!snake || !snake.alive || snake.isBot) return;
+    if (!snake || !snake.alive || snake.isBot || this.status !== 'playing') return;
 
     const now = Date.now();
-    // Anti-cheat packet rate guard & finite number validation
+    // Anti-cheat packet rate guard, timestamp sanity, and finite angle validation
+    if (typeof packet.timestamp === 'number' && Math.abs(now - packet.timestamp) > 60000) {
+      // Ignore severely skewed/replayed timestamps while keeping connection stable
+      return;
+    }
     if (now - snake.lastPacketAt < 1000) {
       snake.packetBurstCount += 1;
       if (snake.packetBurstCount > 90) return;
@@ -461,82 +507,137 @@ export class GameRoom {
   private updateBots(now: number): void {
     for (const bot of this.snakes.values()) {
       if (!bot.isBot || !bot.alive) continue;
+      const diff = bot.botDifficulty || 'medium';
       const head = bot.segments[0];
       let steerAngle = bot.angle;
 
-      // Avoid walls
-      const edgeMargin = 180;
-      if (head.x < edgeMargin || head.x > this.arenaWidth - edgeMargin || head.y < edgeMargin || head.y > this.arenaHeight - edgeMargin) {
-        steerAngle = Math.atan2(this.arenaHeight / 2 - head.y, this.arenaWidth / 2 - head.x);
-        bot.targetAngle = steerAngle;
+      // Easy bots react slower and skip every other tick
+      if (diff === 'easy' && this.tick % 3 !== 0) {
         bot.boosting = false;
         continue;
       }
 
-      // Avoid Battle Royale danger zone
+      // 1. Arena Wall Avoidance
+      const edgeMargin = diff === 'insane' || diff === 'hard' ? 210 : 165;
+      if (head.x < edgeMargin || head.x > this.arenaWidth - edgeMargin || head.y < edgeMargin || head.y > this.arenaHeight - edgeMargin) {
+        steerAngle = Math.atan2(this.arenaHeight / 2 - head.y, this.arenaWidth / 2 - head.x);
+        bot.targetAngle = normalizeAngle(steerAngle);
+        bot.boosting = false;
+        continue;
+      }
+
+      // 2. Battle Royale Safe Zone Mastery
       if (this.safeZone) {
         const distFromCenter = Math.hypot(head.x - this.safeZone.centerX, head.y - this.safeZone.centerY);
-        if (distFromCenter > this.safeZone.currentRadius * 0.85) {
+        if (distFromCenter > this.safeZone.currentRadius * (diff === 'insane' ? 0.8 : 0.86)) {
           bot.targetAngle = Math.atan2(this.safeZone.centerY - head.y, this.safeZone.centerX - head.x);
-          bot.boosting = bot.desiredLength > 20;
+          bot.boosting = bot.desiredLength > 18 && diff !== 'easy';
           continue;
         }
       }
 
-      // Avoid nearby obstacles and rival bodies
+      // 3. Predictive Obstacle & Rival Body Repulsion (scales with difficulty)
+      const lookaheadPx = diff === 'insane' ? 95 : diff === 'hard' ? 70 : 30;
+      const probeX = head.x + Math.cos(bot.angle) * lookaheadPx;
+      const probeY = head.y + Math.sin(bot.angle) * lookaheadPx;
+
       let danger = false;
+      const obsAvoidSq = (diff === 'insane' ? 195 : diff === 'hard' ? 175 : 145) ** 2;
       for (const obs of this.obstacles) {
         const cx = obs.x + obs.w / 2;
         const cy = obs.y + obs.h / 2;
-        if (distanceSq(head.x, head.y, cx, cy) < 160 * 160) {
+        if (distanceSq(probeX, probeY, cx, cy) < obsAvoidSq || distanceSq(head.x, head.y, cx, cy) < obsAvoidSq * 0.7) {
           steerAngle = Math.atan2(head.y - cy, head.x - cx);
           danger = true;
           break;
         }
       }
 
+      const bodyAvoidSq = (diff === 'insane' ? 165 : diff === 'hard' ? 145 : diff === 'medium' ? 115 : 85) ** 2;
+      const segStep = diff === 'insane' || diff === 'hard' ? 2 : 4;
       if (!danger) {
+        let repulseX = 0;
+        let repulseY = 0;
+        let threatCount = 0;
         for (const other of this.snakes.values()) {
           if (other.id === bot.id || !other.alive) continue;
           if (this.mode === 'team' && other.team === bot.team) continue;
-          for (let i = 0; i < other.segments.length; i += 3) {
+          for (let i = 0; i < other.segments.length; i += segStep) {
             const seg = other.segments[i];
-            if (distanceSq(head.x, head.y, seg.x, seg.y) < 120 * 120) {
-              steerAngle = Math.atan2(head.y - seg.y, head.x - seg.x);
-              danger = true;
-              break;
+            const d2 = distanceSq(probeX, probeY, seg.x, seg.y);
+            if (d2 < bodyAvoidSq && d2 > 1) {
+              const d = Math.sqrt(d2);
+              repulseX += (probeX - seg.x) / d;
+              repulseY += (probeY - seg.y) / d;
+              threatCount += 1;
             }
           }
-          if (danger) break;
+        }
+        if (threatCount > 0) {
+          steerAngle = Math.atan2(repulseY, repulseX);
+          danger = true;
         }
       }
 
-      if (!danger) {
-        // Seek nearest high-value food
-        let bestDist = Infinity;
+      // 4. Hard/Insane Tactical Head-Cut Interception
+      let interceptTarget: InternalSnake | null = null;
+      if (!danger && (diff === 'hard' || diff === 'insane')) {
+        let closestRivalD2 = (diff === 'insane' ? 460 : 320) ** 2;
+        for (const other of this.snakes.values()) {
+          if (other.id === bot.id || !other.alive) continue;
+          if (this.mode === 'team' && other.team === bot.team) continue;
+          if (now < other.invulnerableUntil || now < other.invisibleUntil) continue;
+          const rHead = other.segments[0];
+          const d2 = distanceSq(head.x, head.y, rHead.x, rHead.y);
+          if (d2 < closestRivalD2 && bot.length >= other.length - 4) {
+            closestRivalD2 = d2;
+            interceptTarget = other;
+          }
+        }
+      }
+
+      let wantBoost = false;
+      if (!danger && interceptTarget) {
+        const rHead = interceptTarget.segments[0];
+        const cutX = rHead.x + Math.cos(interceptTarget.angle) * 115;
+        const cutY = rHead.y + Math.sin(interceptTarget.angle) * 115;
+        steerAngle = Math.atan2(cutY - head.y, cutX - head.x);
+        wantBoost = bot.desiredLength > 24 && (diff === 'insane' || Math.random() < 0.45);
+      } else if (!danger) {
+        // 5. Food & Power-Up Seeking
+        let bestScore = Infinity;
         let targetFood: FoodItem | null = null;
         for (const f of this.foods.values()) {
-          const d = distanceSq(head.x, head.y, f.x, f.y) / (f.value > 15 ? 2.5 : 1);
-          if (d < bestDist) {
-            bestDist = d;
+          const priority = f.powerUp ? 3.4 : f.kind === 'dropped' ? 2.6 : f.value > 15 ? 2.2 : 1;
+          const d = distanceSq(head.x, head.y, f.x, f.y) / (diff === 'easy' ? 1 : priority);
+          if (d < bestScore) {
+            bestScore = d;
             targetFood = f;
           }
         }
         if (targetFood) {
           steerAngle = Math.atan2(targetFood.y - head.y, targetFood.x - head.x);
+          if (diff !== 'easy' && (targetFood.kind === 'dropped' || targetFood.powerUp) && bestScore < 220 * 220 && bot.desiredLength > 22) {
+            wantBoost = diff === 'insane' || Math.random() < 0.25;
+          }
         } else if (this.tick % 20 === 0) {
           steerAngle = bot.angle + (Math.random() - 0.5) * 1.1;
         }
+      } else if ((diff === 'hard' || diff === 'insane') && bot.desiredLength > 20) {
+        wantBoost = Math.random() < 0.35;
       }
 
       bot.targetAngle = normalizeAngle(steerAngle);
-      bot.boosting = !danger && bot.desiredLength > 26 && Math.random() < 0.08 && now >= bot.boostCooldownUntil;
+      bot.boosting = wantBoost && bot.desiredLength > MIN_BOOST_LENGTH && now >= bot.boostCooldownUntil;
     }
   }
 
   private replenishFood(): void {
     const baseFoodCount = this.arenaWidth >= 4000 ? 320 : this.arenaWidth >= 3000 ? 230 : 140;
-    const targetCount = this.activeEvent === 'food_frenzy' ? Math.round(baseFoodCount * 1.65) : baseFoodCount;
+    const targetCount =
+      this.activeEvent === 'food_frenzy' || this.activeEvent === 'cyber_overdrive'
+        ? Math.round(baseFoodCount * 1.65)
+        : baseFoodCount;
 
     while (this.foods.size < targetCount) {
       let x = 80 + Math.random() * (this.arenaWidth - 160);
@@ -556,8 +657,8 @@ export class GameRoom {
       let radius = 7;
       let color = NORMAL_FOOD_COLORS[Math.floor(Math.random() * NORMAL_FOOD_COLORS.length)];
 
-      const goldenChance = this.activeEvent === 'golden_rush' ? 0.14 : 0.035;
-      const powerChance = this.activeEvent === 'power_surge' ? 0.12 : 0.03;
+      const goldenChance = this.activeEvent === 'golden_rush' || this.activeEvent === 'cyber_overdrive' ? 0.14 : 0.035;
+      const powerChance = this.activeEvent === 'power_surge' || this.activeEvent === 'cyber_overdrive' ? 0.12 : 0.03;
 
       if (roll < goldenChance) {
         kind = 'golden';
@@ -595,7 +696,7 @@ export class GameRoom {
       this.activeEvent = 'none';
       this.nextEventAt = now + 26000;
     } else if (this.activeEvent === 'none' && now >= this.nextEventAt) {
-      const events: ArenaEventType[] = ['food_frenzy', 'golden_rush', 'power_surge', 'magnet_storm'];
+      const events: ArenaEventType[] = ['food_frenzy', 'golden_rush', 'power_surge', 'magnet_storm', 'cyber_overdrive'];
       this.activeEvent = events[Math.floor(Math.random() * events.length)];
       this.eventEndsAt = now + 16000;
     }
@@ -663,7 +764,6 @@ export class GameRoom {
     }
 
     if (powerUp === 'slowdown') {
-      // Slow nearby rival snakes within 420px
       const head = snake.segments[0];
       for (const other of this.snakes.values()) {
         if (other.id === snake.id || !other.alive) continue;
@@ -684,12 +784,10 @@ export class GameRoom {
   ): void {
     if (!victim.alive) return;
 
-    // Shield absorbs non-zone fatal collisions once
     if (victim.shieldCharges > 0 && reason !== 'zone') {
       victim.shieldCharges -= 1;
       victim.invulnerableUntil = Date.now() + 1400;
       victim.activePowerUps = victim.activePowerUps.filter((p) => p.type !== 'shield' || victim.shieldCharges > 0);
-      // Bounce back gently on wall/obstacle hit
       if (reason === 'wall' || reason === 'obstacle') {
         victim.angle = normalizeAngle(victim.angle + Math.PI * 0.75);
         victim.targetAngle = victim.angle;
@@ -700,9 +798,8 @@ export class GameRoom {
     victim.alive = false;
     victim.boosting = false;
     victim.deathTime = Date.now();
-    if (this.mode === 'battle_royale') {
+    if (this.mode === 'battle_royale' || this.settings.isRanked) {
       victim.spectating = true;
-      this.aliveEliminationOrder.push(victim.playerId);
     }
 
     if (killer && killer.id !== victim.id) {
@@ -722,7 +819,6 @@ export class GameRoom {
     });
     this.killFeed = this.killFeed.slice(0, 6);
 
-    // Drop glowing food orbs along victim's body
     const dropStep = Math.max(1, Math.floor(victim.segments.length / Math.min(35, victim.segments.length)));
     for (let i = 0; i < victim.segments.length; i += dropStep) {
       const seg = victim.segments[i];
@@ -739,7 +835,6 @@ export class GameRoom {
       });
     }
 
-    // Bots respawn in Arena & Team modes
     if (victim.isBot && this.mode !== 'battle_royale') {
       setTimeout(() => {
         if (this.status === 'playing' && this.snakes.has(victim.playerId)) {
@@ -749,11 +844,88 @@ export class GameRoom {
     }
   }
 
+  private recordReplayKeyframe(now: number): void {
+    // Capture 5 Hz keyframes (every 5 ticks) up to 450 frames (~90 seconds)
+    if (this.tick % 5 !== 0) return;
+    if (this.replayFrames.length >= 450) {
+      this.replayFrames.shift();
+    }
+    const snakesFrame = [];
+    for (const s of this.snakes.values()) {
+      if (!s.alive) continue;
+      // Compactly sample every 2nd segment (plus tail) to keep replay payload fast & light
+      const compactSegs: Vec2[] = [];
+      for (let i = 0; i < s.segments.length; i += 2) {
+        compactSegs.push({ x: Math.round(s.segments[i].x), y: Math.round(s.segments[i].y) });
+      }
+      if (s.segments.length > 1) {
+        const tail = s.segments[s.segments.length - 1];
+        compactSegs.push({ x: Math.round(tail.x), y: Math.round(tail.y) });
+      }
+      snakesFrame.push({
+        playerId: s.playerId,
+        name: s.name,
+        team: s.team,
+        angle: Number(s.angle.toFixed(3)),
+        score: s.score,
+        kills: s.kills,
+        boosting: s.boosting,
+        shieldCharges: s.shieldCharges,
+        invisibleUntil: s.invisibleUntil,
+        customization: s.customization,
+        segments: compactSegs,
+      });
+    }
+    if (snakesFrame.length === 0) return;
+    const foodsFrame = Array.from(this.foods.values())
+      .slice(0, 180)
+      .map((f) => ({
+        id: f.id,
+        x: Math.round(f.x),
+        y: Math.round(f.y),
+        value: f.value,
+        radius: f.radius,
+        color: f.color,
+        kind: f.kind,
+        powerUp: f.powerUp,
+      }));
+    this.replayFrames.push({
+      tick: this.tick,
+      tOffsetMs: now - this.matchStartedAt,
+      snakes: snakesFrame,
+      foods: foodsFrame,
+      safeZone: this.safeZone ? { ...this.safeZone } : undefined,
+      teamScores: this.mode === 'team' ? { ...this.teamScores } : undefined,
+      activeEvent: this.activeEvent,
+    });
+  }
+
+  public exportReplay(winnerName?: string): MatchReplay | undefined {
+    if (this.replayFrames.length < 3) return undefined;
+    const now = Date.now();
+    return {
+      replayId: `rep-${this.roomId}-${now.toString(36)}`,
+      roomId: this.roomId,
+      mode: this.mode,
+      mapId: this.mapId,
+      isRanked: this.settings.isRanked,
+      tournamentId: this.settings.tournamentId,
+      arenaWidth: this.arenaWidth,
+      arenaHeight: this.arenaHeight,
+      durationSec: Math.max(1, Math.round((now - this.matchStartedAt) / 1000)),
+      recordedAt: new Date(now).toISOString(),
+      winnerName: winnerName || this.winnerName,
+      playerNames: Array.from(this.snakes.values()).map((s) => s.name),
+      frameCount: this.replayFrames.length,
+      obstacles: this.obstacles,
+      frames: this.replayFrames,
+    };
+  }
+
   private step(): void {
     const now = Date.now();
     this.tick += 1;
 
-    // Clean stale disconnected human players after 25s grace period
     for (const [id, snake] of this.snakes.entries()) {
       if (!snake.isBot && snake.disconnectedAt && now - snake.disconnectedAt > 25000) {
         this.snakes.delete(id);
@@ -766,13 +938,15 @@ export class GameRoom {
       this.updateSafeZone(now);
       this.replenishFood();
 
-      // Move snakes & evaluate food / boost
       for (const snake of this.snakes.values()) {
         if (!snake.alive) continue;
 
         snake.activePowerUps = snake.activePowerUps.filter((p) => p.expiresAt > now);
         const hasSpeedBuff = snake.activePowerUps.some((p) => p.type === 'speed');
-        const hasMagnet = snake.activePowerUps.some((p) => p.type === 'magnet') || this.activeEvent === 'magnet_storm';
+        const hasMagnet =
+          snake.activePowerUps.some((p) => p.type === 'magnet') ||
+          this.activeEvent === 'magnet_storm' ||
+          this.activeEvent === 'cyber_overdrive';
         const isSlowed = now < snake.slowedUntil;
 
         if (snake.boosting && snake.desiredLength <= MIN_BOOST_LENGTH) {
@@ -794,7 +968,6 @@ export class GameRoom {
           y: head.y + Math.sin(snake.angle) * snake.speed * TICK_DT,
         };
 
-        // Boost mass trade-off
         if (snake.boosting) {
           snake.desiredLength = Math.max(MIN_BOOST_LENGTH, snake.desiredLength - 1.8 * TICK_DT);
           if (this.tick - this.lastBoostDropTick >= 5 && Math.random() < 0.35) {
@@ -814,7 +987,6 @@ export class GameRoom {
           }
         }
 
-        // Resample body along high-res trail
         snake.trail.unshift(nextHead);
         const targetCount = Math.max(8, Math.floor(snake.desiredLength));
         const newSegments: Vec2[] = [nextHead];
@@ -851,7 +1023,6 @@ export class GameRoom {
           snake.trail.length = targetCount * 4 + 20;
         }
 
-        // Magnet pull & food collection
         const magnetRadiusSq = hasMagnet ? 170 * 170 : 0;
         const eatRadiusSq = (HEAD_RADIUS + 14) * (HEAD_RADIUS + 14);
         for (const [foodId, food] of this.foods.entries()) {
@@ -876,12 +1047,10 @@ export class GameRoom {
         }
       }
 
-      // Collisions: walls, obstacles, safe zone, snake-vs-snake
       for (const snake of this.snakes.values()) {
         if (!snake.alive) continue;
         const head = snake.segments[0];
 
-        // Arena boundaries
         if (
           head.x < HEAD_RADIUS ||
           head.x > this.arenaWidth - HEAD_RADIUS ||
@@ -892,7 +1061,6 @@ export class GameRoom {
           continue;
         }
 
-        // Obstacles
         let hitObstacle = false;
         for (const obs of this.obstacles) {
           if (
@@ -910,7 +1078,6 @@ export class GameRoom {
           continue;
         }
 
-        // Battle Royale shrinking zone
         if (this.safeZone) {
           const dCenter = Math.hypot(head.x - this.safeZone.centerX, head.y - this.safeZone.centerY);
           if (dCenter > this.safeZone.currentRadius) {
@@ -928,18 +1095,15 @@ export class GameRoom {
           }
         }
 
-        // Snake vs Snake collision (skip if invulnerable)
         if (now < snake.invulnerableUntil) continue;
         const hitDistSq = (HEAD_RADIUS + BODY_RADIUS - 3) * (HEAD_RADIUS + BODY_RADIUS - 3);
         let killer: InternalSnake | undefined;
         for (const other of this.snakes.values()) {
           if (other.id === snake.id || !other.alive) continue;
           if (this.mode === 'team' && other.team === snake.team) continue;
-          // Start from segment 1 (or 0 for head-on where larger/equal survives or both die)
           for (let i = 0; i < other.segments.length; i++) {
             const seg = other.segments[i];
             if (distanceSq(head.x, head.y, seg.x, seg.y) <= hitDistSq) {
-              // Head-on tiebreaker: smaller snake gets eliminated
               if (i === 0 && snake.length > other.length + 3) {
                 continue;
               }
@@ -954,7 +1118,7 @@ export class GameRoom {
         }
       }
 
-      // Check end conditions for Team & Battle Royale
+      this.recordReplayKeyframe(now);
       this.checkMatchEndConditions(now);
     }
 
@@ -964,13 +1128,14 @@ export class GameRoom {
   private checkMatchEndConditions(now: number): void {
     if (this.status !== 'playing') return;
 
+    const aliveSnakes = Array.from(this.snakes.values()).filter((s) => s.alive);
+    const totalParticipants = this.snakes.size;
+
     if (this.mode === 'team' && this.matchEndsAt > 0 && now >= this.matchEndsAt) {
       this.status = 'ended';
       this.winnerTeam = this.teamScores.red >= this.teamScores.blue ? 'red' : 'blue';
       this.finalizeMatch();
     } else if (this.mode === 'battle_royale') {
-      const totalParticipants = this.snakes.size;
-      const aliveSnakes = Array.from(this.snakes.values()).filter((s) => s.alive);
       if (totalParticipants >= 2 && aliveSnakes.length <= 1) {
         this.status = 'ended';
         if (aliveSnakes[0]) {
@@ -987,6 +1152,27 @@ export class GameRoom {
         }
         this.finalizeMatch();
       }
+    } else if ((this.settings.isRanked || this.settings.tournamentId) && this.matchEndsAt > 0) {
+      // Ranked/Tournament Arena ends either when timer expires OR last survivor remains
+      if ((totalParticipants >= 2 && aliveSnakes.length <= 1) || now >= this.matchEndsAt) {
+        this.status = 'ended';
+        const sorted = Array.from(this.snakes.values()).sort((a, b) => {
+          if (a.alive !== b.alive) return a.alive ? -1 : 1;
+          return b.score - a.score || b.kills - a.kills;
+        });
+        if (sorted[0]) {
+          this.winnerPlayerId = sorted[0].playerId;
+          this.winnerName = sorted[0].name;
+        }
+        this.finalizeMatch();
+      }
+    }
+  }
+
+  public forceEndForValidation(): void {
+    if (this.status === 'playing') {
+      this.status = 'ended';
+      this.finalizeMatch();
     }
   }
 
@@ -996,16 +1182,36 @@ export class GameRoom {
     const now = Date.now();
     const sorted = Array.from(this.snakes.values()).sort((a, b) => {
       if (a.alive !== b.alive) return a.alive ? -1 : 1;
-      return b.score - a.score;
+      return b.score - a.score || b.kills - a.kills;
     });
+
+    if (!this.winnerName && sorted[0]) {
+      this.winnerPlayerId = sorted[0].playerId;
+      this.winnerName = sorted[0].name;
+    }
+
+    const humanParticipants = sorted
+      .filter((s) => !s.isBot)
+      .map((s, idx) => ({
+        playerId: s.playerId,
+        elo: s.elo || 1000,
+        placement: idx + 1,
+      }));
+    const eloDeltas = this.settings.isRanked ? computeMultiplayerEloDeltas(humanParticipants) : {};
+    const replay = this.exportReplay(this.winnerName);
 
     this.onMatchEnd({
       roomId: this.roomId,
       mode: this.mode,
       mapId: this.mapId,
+      isRanked: this.settings.isRanked,
+      tournamentId: this.settings.tournamentId,
+      replay,
       snakes: sorted.map((s, idx) => ({
         playerId: s.playerId,
         name: s.name,
+        elo: s.elo || 1000,
+        eloDelta: this.settings.isRanked && !s.isBot ? eloDeltas[s.playerId] ?? 0 : undefined,
         score: s.score,
         length: s.length,
         kills: s.kills,
@@ -1033,6 +1239,7 @@ export class GameRoom {
         length: s.length,
         kills: s.kills,
         team: s.team,
+        elo: s.elo,
         alive: s.alive,
         isBot: s.isBot,
       });
@@ -1044,6 +1251,8 @@ export class GameRoom {
         name: s.name,
         team: s.team,
         isBot: s.isBot,
+        botDifficulty: s.botDifficulty,
+        elo: s.elo,
         alive: s.alive,
         spectating: s.spectating,
         score: s.score,
@@ -1077,6 +1286,8 @@ export class GameRoom {
       arenaWidth: this.arenaWidth,
       arenaHeight: this.arenaHeight,
       status: this.status,
+      isRanked: this.settings.isRanked,
+      tournamentId: this.settings.tournamentId,
       matchEndsAt: this.matchEndsAt || undefined,
       timeRemainingSec: this.matchEndsAt ? Math.max(0, Math.ceil((this.matchEndsAt - now) / 1000)) : undefined,
       activeEvent: this.activeEvent,
@@ -1114,6 +1325,8 @@ export class GameRoom {
       playerCount: this.getHumanCount(),
       maxPlayers: this.settings.maxPlayers,
       isPrivate: this.settings.isPrivate,
+      isRanked: this.settings.isRanked,
+      tournamentId: this.settings.tournamentId,
       status: this.status,
     };
   }

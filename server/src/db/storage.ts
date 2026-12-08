@@ -5,9 +5,17 @@ import { createClient, type RedisClientType } from 'redis';
 import {
   ACHIEVEMENTS,
   INITIAL_UNLOCKED_MAPS,
+  MAP_THEMES,
   MISSIONS,
+  getCurrentSeason,
+  getRankTier,
   xpRequiredForLevel,
+  type GameModeId,
   type GlobalLeaderboardRow,
+  type GlobalTournament,
+  type MapId,
+  type MatchReplay,
+  type MatchReplayMeta,
   type MatchResultSummary,
   type PlayerProfile,
 } from '@snakeverse/shared';
@@ -16,10 +24,73 @@ interface LocalDatabase {
   players: Record<string, PlayerProfile>;
   leaderboard: GlobalLeaderboardRow[];
   friends: Record<string, string[]>;
+  replays: MatchReplay[];
+  tournaments: GlobalTournament[];
 }
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DATA_FILE = path.join(DATA_DIR, 'snakeverse-db.json');
+
+const VALID_MODES = new Set<GameModeId>([
+  'classic',
+  'arena',
+  'battle_royale',
+  'team',
+  'friends',
+  'infinite',
+  'challenge',
+  'ranked',
+  'tournament',
+]);
+
+function createDefaultTournaments(): GlobalTournament[] {
+  const now = Date.now();
+  const season = getCurrentSeason();
+  return [
+    {
+      id: `tourney-${season.id}-grand-arena`,
+      title: 'Snakeverse Grand Championship',
+      description: 'Global Arena points tournament. Top players earn massive Coins, XP & Glory.',
+      mode: 'arena',
+      mapId: 'neon-cyber',
+      status: 'active',
+      startsAt: new Date(now - 3600000).toISOString(),
+      endsAt: new Date(now + 7 * 86400000).toISOString(),
+      prizeCoins: 2500,
+      prizeXp: 1500,
+      maxPlayers: 128,
+      entries: [],
+    },
+    {
+      id: `tourney-${season.id}-royale-open`,
+      title: 'Volcanic Battle Royale Cup',
+      description: 'High-stakes Battle Royale survival circuit on Lava World.',
+      mode: 'battle_royale',
+      mapId: 'lava-world',
+      status: 'active',
+      startsAt: new Date(now - 1800000).toISOString(),
+      endsAt: new Date(now + 5 * 86400000).toISOString(),
+      prizeCoins: 2000,
+      prizeXp: 1200,
+      maxPlayers: 128,
+      entries: [],
+    },
+    {
+      id: `tourney-${season.id}-cosmic-teams`,
+      title: 'Cosmic Squad Clash',
+      description: 'Team Snake championship across Space Arena.',
+      mode: 'team',
+      mapId: 'space-arena',
+      status: 'upcoming',
+      startsAt: new Date(now + 86400000).toISOString(),
+      endsAt: new Date(now + 10 * 86400000).toISOString(),
+      prizeCoins: 1800,
+      prizeXp: 1000,
+      maxPlayers: 64,
+      entries: [],
+    },
+  ];
+}
 
 function createDefaultProfile(playerId: string, username?: string): PlayerProfile {
   return {
@@ -29,6 +100,10 @@ function createDefaultProfile(playerId: string, username?: string): PlayerProfil
     xp: 0,
     xpToNext: xpRequiredForLevel(1),
     coins: 150,
+    elo: 1000,
+    rankTier: getRankTier(1000),
+    rankedWins: 0,
+    rankedMatches: 0,
     selectedSkin: 'cyber-neon',
     selectedTrail: 'neon-pulse',
     selectedFoodSkin: 'energy-orb',
@@ -57,10 +132,60 @@ function createDefaultProfile(playerId: string, username?: string): PlayerProfil
   };
 }
 
+function hydrateProfile(p: PlayerProfile): PlayerProfile {
+  if (typeof p.elo !== 'number' || !Number.isFinite(p.elo)) p.elo = 1000;
+  p.rankTier = getRankTier(p.elo);
+  if (typeof p.rankedWins !== 'number') p.rankedWins = 0;
+  if (typeof p.rankedMatches !== 'number') p.rankedMatches = 0;
+  p.xpToNext = xpRequiredForLevel(p.level);
+  return p;
+}
+
+export function validateMatchSubmission(input: {
+  mode: GameModeId;
+  mapId: MapId;
+  score: number;
+  length: number;
+  kills: number;
+  durationSec: number;
+  foodEaten?: number;
+}): { valid: boolean; reason?: string } {
+  if (!VALID_MODES.has(input.mode)) {
+    return { valid: false, reason: 'Invalid game mode.' };
+  }
+  if (!MAP_THEMES[input.mapId]) {
+    return { valid: false, reason: 'Invalid map ID.' };
+  }
+  if (!Number.isFinite(input.score) || input.score < 0 || input.score > 250000) {
+    return { valid: false, reason: 'Score out of valid bounds.' };
+  }
+  if (!Number.isFinite(input.durationSec) || input.durationSec < 1 || input.durationSec > 14400) {
+    return { valid: false, reason: 'Duration out of valid bounds.' };
+  }
+  // Competitive anti-cheat plausibility check on client-reported solo runs
+  const maxPlausibleScore = input.durationSec * 140 + 350;
+  if ((input.mode === 'classic' || input.mode === 'infinite' || input.mode === 'challenge') && input.score > maxPlausibleScore) {
+    return { valid: false, reason: 'Score exceeds plausible rate validation.' };
+  }
+  if (input.length < 1 || input.length > 2500) {
+    return { valid: false, reason: 'Length out of valid bounds.' };
+  }
+  if (input.kills < 0 || input.kills > 500) {
+    return { valid: false, reason: 'Kills out of valid bounds.' };
+  }
+  return { valid: true };
+}
+
 export class StorageService {
   private pgPool: Pool | null = null;
   private redis: RedisClientType | null = null;
-  private localDb: LocalDatabase = { players: {}, leaderboard: [], friends: {} };
+  private localDb: LocalDatabase = {
+    players: {},
+    leaderboard: [],
+    friends: {},
+    replays: [],
+    tournaments: createDefaultTournaments(),
+  };
   private usePg = false;
 
   async init(): Promise<void> {
@@ -70,9 +195,22 @@ export class StorageService {
     if (fs.existsSync(DATA_FILE)) {
       try {
         const raw = fs.readFileSync(DATA_FILE, 'utf8');
-        this.localDb = JSON.parse(raw) as LocalDatabase;
+        const parsed = JSON.parse(raw) as Partial<LocalDatabase>;
+        this.localDb = {
+          players: parsed.players || {},
+          leaderboard: parsed.leaderboard || [],
+          friends: parsed.friends || {},
+          replays: parsed.replays || [],
+          tournaments: parsed.tournaments && parsed.tournaments.length > 0 ? parsed.tournaments : createDefaultTournaments(),
+        };
       } catch {
-        this.localDb = { players: {}, leaderboard: [], friends: {} };
+        this.localDb = {
+          players: {},
+          leaderboard: [],
+          friends: {},
+          replays: [],
+          tournaments: createDefaultTournaments(),
+        };
       }
     }
 
@@ -124,13 +262,18 @@ export class StorageService {
           'SELECT * FROM match_history WHERE player_id = $1 ORDER BY created_at DESC LIMIT 20',
           [playerId],
         );
-        const profile: PlayerProfile = {
+        const elo = typeof r.elo === 'number' ? r.elo : 1000;
+        const profile: PlayerProfile = hydrateProfile({
           playerId: r.player_id,
           username: username && username.trim() ? username.trim().slice(0, 18) : r.username,
           level: r.level,
           xp: r.xp,
           xpToNext: xpRequiredForLevel(r.level),
           coins: r.coins,
+          elo,
+          rankTier: getRankTier(elo),
+          rankedWins: r.ranked_wins ?? 0,
+          rankedMatches: r.ranked_matches ?? 0,
           selectedSkin: r.selected_skin,
           selectedTrail: r.selected_trail,
           selectedFoodSkin: r.selected_food_skin,
@@ -159,7 +302,7 @@ export class StorageService {
             coinsEarned: h.coins_earned,
             timestamp: new Date(h.created_at).getTime(),
           })),
-        };
+        });
         if (username && username.trim() && username.trim() !== r.username) {
           await this.saveProfile(profile);
         }
@@ -173,25 +316,30 @@ export class StorageService {
     if (!this.localDb.players[playerId]) {
       this.localDb.players[playerId] = createDefaultProfile(playerId, username);
       this.saveLocal();
-    } else if (username && username.trim()) {
-      this.localDb.players[playerId].username = username.trim().slice(0, 18);
-      this.saveLocal();
+    } else {
+      hydrateProfile(this.localDb.players[playerId]);
+      if (username && username.trim()) {
+        this.localDb.players[playerId].username = username.trim().slice(0, 18);
+        this.saveLocal();
+      }
     }
     return this.localDb.players[playerId];
   }
 
   async saveProfile(profile: PlayerProfile): Promise<void> {
+    hydrateProfile(profile);
     if (this.usePg && this.pgPool) {
       await this.pgPool.query(
         `INSERT INTO players (
-          player_id, username, level, xp, coins,
+          player_id, username, level, xp, coins, elo, rank_tier, ranked_wins, ranked_matches,
           selected_skin, selected_trail, selected_food_skin,
           custom_primary_color, custom_secondary_color,
           unlocked_skins, unlocked_trails, unlocked_food_skins, unlocked_maps,
           achievements, completed_missions, daily_streak, last_daily_claim_date, stats, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::jsonb,$17,$18,$19::jsonb,NOW())
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,$17::jsonb,$18::jsonb,$19::jsonb,$20::jsonb,$21,$22,$23::jsonb,NOW())
         ON CONFLICT (player_id) DO UPDATE SET
           username=EXCLUDED.username, level=EXCLUDED.level, xp=EXCLUDED.xp, coins=EXCLUDED.coins,
+          elo=EXCLUDED.elo, rank_tier=EXCLUDED.rank_tier, ranked_wins=EXCLUDED.ranked_wins, ranked_matches=EXCLUDED.ranked_matches,
           selected_skin=EXCLUDED.selected_skin, selected_trail=EXCLUDED.selected_trail,
           selected_food_skin=EXCLUDED.selected_food_skin,
           custom_primary_color=EXCLUDED.custom_primary_color,
@@ -207,6 +355,10 @@ export class StorageService {
           profile.level,
           profile.xp,
           profile.coins,
+          profile.elo,
+          profile.rankTier,
+          profile.rankedWins,
+          profile.rankedMatches,
           profile.selectedSkin,
           profile.selectedTrail,
           profile.selectedFoodSkin,
@@ -231,6 +383,8 @@ export class StorageService {
       if (row.playerId === profile.playerId) {
         row.username = profile.username;
         row.level = profile.level;
+        row.elo = profile.elo;
+        row.rankTier = profile.rankTier;
       }
     }
     this.saveLocal();
@@ -252,11 +406,14 @@ export class StorageService {
     username: string,
     input: Omit<MatchResultSummary, 'xpEarned' | 'coinsEarned' | 'timestamp' | 'unlockedAchievements'> & {
       foodEaten?: number;
+      isRanked?: boolean;
     },
   ): Promise<{ profile: PlayerProfile; summary: MatchResultSummary }> {
     const profile = await this.getOrCreateProfile(playerId, username);
+    const season = getCurrentSeason();
 
-    const baseXp = Math.max(25, Math.min(800, Math.round(input.score * 0.35 + input.kills * 45 + (input.won ? 120 : 20))));
+    const rawXp = Math.max(25, Math.min(800, Math.round(input.score * 0.35 + input.kills * 45 + (input.won ? 120 : 20))));
+    const baseXp = Math.round(rawXp * season.xpMultiplier);
     const baseCoins = Math.max(15, Math.min(400, Math.round(input.score * 0.12 + input.kills * 20 + (input.won ? 60 : 10))));
 
     profile.stats.gamesPlayed += 1;
@@ -265,10 +422,19 @@ export class StorageService {
     profile.stats.totalFoodEaten += input.foodEaten ?? Math.max(1, Math.round(input.score / 10));
     profile.stats.totalPlayTimeSec += input.durationSec;
 
+    if (input.isRanked || input.mode === 'ranked') {
+      profile.rankedMatches += 1;
+      if (input.won) profile.rankedWins += 1;
+      if (typeof input.eloDelta === 'number') {
+        profile.elo = Math.max(100, profile.elo + input.eloDelta);
+        profile.rankTier = getRankTier(profile.elo);
+      }
+    }
+
     if (input.mode === 'classic' && input.score > profile.stats.bestClassicScore) {
       profile.stats.bestClassicScore = input.score;
     }
-    if ((input.mode === 'arena' || input.mode === 'team' || input.mode === 'friends') && input.score > profile.stats.bestArenaScore) {
+    if ((input.mode === 'arena' || input.mode === 'team' || input.mode === 'friends' || input.mode === 'ranked' || input.mode === 'tournament') && input.score > profile.stats.bestArenaScore) {
       profile.stats.bestArenaScore = input.score;
     }
     if (input.mode === 'infinite' && input.score > profile.stats.bestInfiniteScore) {
@@ -299,7 +465,7 @@ export class StorageService {
     tryUnlockAchievement('first_bite', profile.stats.gamesPlayed >= 1);
     tryUnlockAchievement('hunter_5', profile.stats.totalKills >= 5);
     tryUnlockAchievement('classic_500', profile.stats.bestClassicScore >= 500);
-    tryUnlockAchievement('survivor_royale', input.won && (input.mode === 'battle_royale' || input.mode === 'arena'));
+    tryUnlockAchievement('survivor_royale', input.won && (input.mode === 'battle_royale' || input.mode === 'arena' || input.mode === 'ranked'));
     tryUnlockAchievement('feast_250', profile.stats.totalFoodEaten >= 250);
     tryUnlockAchievement('infinite_1000', profile.stats.bestInfiniteScore >= 1000);
 
@@ -330,6 +496,10 @@ export class StorageService {
       won: input.won,
       xpEarned: totalXp,
       coinsEarned: totalCoins,
+      eloDelta: input.eloDelta,
+      newElo: profile.elo,
+      replayId: input.replayId,
+      tournamentId: input.tournamentId,
       timestamp: Date.now(),
       unlockedAchievements,
     };
@@ -337,12 +507,13 @@ export class StorageService {
     profile.matchHistory = [summary, ...profile.matchHistory].slice(0, 25);
     await this.saveProfile(profile);
 
-    // Record leaderboard entry
     const lbRow: GlobalLeaderboardRow = {
       playerId: profile.playerId,
       username: profile.username,
       level: profile.level,
-      mode: input.mode,
+      elo: profile.elo,
+      rankTier: profile.rankTier,
+      mode: input.isRanked ? 'ranked' : input.mode,
       score: input.score,
       kills: input.kills,
       mapId: input.mapId,
@@ -376,7 +547,7 @@ export class StorageService {
     } else {
       this.localDb.leaderboard.push(lbRow);
       this.localDb.leaderboard.sort((a, b) => b.score - a.score);
-      this.localDb.leaderboard = this.localDb.leaderboard.slice(0, 300);
+      this.localDb.leaderboard = this.localDb.leaderboard.slice(0, 400);
       this.saveLocal();
     }
 
@@ -384,6 +555,7 @@ export class StorageService {
       try {
         await this.redis.del(`lb:${input.mode}`);
         await this.redis.del('lb:all');
+        await this.redis.del('lb:ranked');
       } catch {
         // ignore cache invalidation error
       }
@@ -420,22 +592,61 @@ export class StorageService {
     }
 
     let rows: GlobalLeaderboardRow[] = [];
-    if (this.usePg && this.pgPool) {
+    if (mode === 'ranked') {
+      if (this.usePg && this.pgPool) {
+        const res = await this.pgPool.query(
+          'SELECT player_id, username, level, elo, rank_tier, ranked_wins, stats FROM players WHERE ranked_matches > 0 ORDER BY elo DESC LIMIT $1',
+          [limit],
+        );
+        rows = res.rows.map((r: Record<string, any>) => ({
+          playerId: r.player_id,
+          username: r.username,
+          level: r.level,
+          elo: r.elo ?? 1000,
+          rankTier: getRankTier(r.elo ?? 1000),
+          mode: 'ranked',
+          score: r.elo ?? 1000,
+          kills: r.stats?.totalKills ?? 0,
+          mapId: 'neon-cyber',
+          achievedAt: new Date().toISOString(),
+        }));
+      } else {
+        rows = Object.values(this.localDb.players)
+          .filter((p) => (p.rankedMatches || 0) > 0)
+          .sort((a, b) => (b.elo || 1000) - (a.elo || 1000))
+          .slice(0, limit)
+          .map((p) => ({
+            playerId: p.playerId,
+            username: p.username,
+            level: p.level,
+            elo: p.elo,
+            rankTier: p.rankTier,
+            mode: 'ranked',
+            score: p.elo,
+            kills: p.stats.totalKills,
+            mapId: 'neon-cyber',
+            achievedAt: new Date().toISOString(),
+          }));
+      }
+    } else if (this.usePg && this.pgPool) {
       const q =
         mode === 'all'
-          ? 'SELECT player_id, username, level, mode, score, kills, map_id, achieved_at FROM leaderboard_entries ORDER BY score DESC LIMIT $1'
-          : 'SELECT player_id, username, level, mode, score, kills, map_id, achieved_at FROM leaderboard_entries WHERE mode = $1 ORDER BY score DESC LIMIT $2';
-      const res = mode === 'all' ? await this.pgPool.query(q, [limit]) : await this.pgPool.query(q, [mode, limit]);
-      rows = res.rows.map((r: Record<string, any>) => ({
-        playerId: r.player_id,
-        username: r.username,
-        level: r.level,
-        mode: r.mode,
-        score: r.score,
-        kills: r.kills,
-        mapId: r.map_id,
-        achievedAt: new Date(r.achieved_at).toISOString(),
-      }));
+          ? 'SELECT DISTINCT ON (player_id) player_id, username, level, mode, score, kills, map_id, achieved_at FROM leaderboard_entries ORDER BY player_id, score DESC'
+          : 'SELECT DISTINCT ON (player_id) player_id, username, level, mode, score, kills, map_id, achieved_at FROM leaderboard_entries WHERE mode = $1 ORDER BY player_id, score DESC';
+      const res = mode === 'all' ? await this.pgPool.query(q) : await this.pgPool.query(q, [mode]);
+      rows = res.rows
+        .map((r: Record<string, any>) => ({
+          playerId: r.player_id,
+          username: r.username,
+          level: r.level,
+          mode: r.mode,
+          score: r.score,
+          kills: r.kills,
+          mapId: r.map_id,
+          achievedAt: new Date(r.achieved_at).toISOString(),
+        }))
+        .sort((a: GlobalLeaderboardRow, b: GlobalLeaderboardRow) => b.score - a.score)
+        .slice(0, limit);
     } else {
       const bestByPlayer = new Map<string, GlobalLeaderboardRow>();
       for (const r of this.localDb.leaderboard) {
@@ -447,6 +658,8 @@ export class StorageService {
             ...r,
             username: prof?.username || r.username,
             level: prof?.level || r.level,
+            elo: prof?.elo ?? r.elo,
+            rankTier: prof?.rankTier ?? r.rankTier,
           });
         }
       }
@@ -487,5 +700,158 @@ export class StorageService {
       this.saveLocal();
     }
     return list;
+  }
+
+  // Replays
+  async saveReplay(replay: MatchReplay): Promise<void> {
+    if (this.usePg && this.pgPool) {
+      const meta: MatchReplayMeta = {
+        replayId: replay.replayId,
+        roomId: replay.roomId,
+        mode: replay.mode,
+        mapId: replay.mapId,
+        isRanked: replay.isRanked,
+        tournamentId: replay.tournamentId,
+        arenaWidth: replay.arenaWidth,
+        arenaHeight: replay.arenaHeight,
+        durationSec: replay.durationSec,
+        recordedAt: replay.recordedAt,
+        winnerName: replay.winnerName,
+        playerNames: replay.playerNames,
+        frameCount: replay.frameCount,
+      };
+      await this.pgPool.query(
+        'INSERT INTO match_replays (replay_id, meta, payload) VALUES ($1, $2::jsonb, $3::jsonb) ON CONFLICT DO NOTHING',
+        [replay.replayId, JSON.stringify(meta), JSON.stringify(replay)],
+      );
+      return;
+    }
+
+    this.localDb.replays.unshift(replay);
+    this.localDb.replays = this.localDb.replays.slice(0, 35);
+    this.saveLocal();
+  }
+
+  async listReplays(limit = 20): Promise<MatchReplayMeta[]> {
+    if (this.usePg && this.pgPool) {
+      const res = await this.pgPool.query(
+        'SELECT meta FROM match_replays ORDER BY created_at DESC LIMIT $1',
+        [limit],
+      );
+      return res.rows.map((r: Record<string, any>) => r.meta as MatchReplayMeta);
+    }
+    return this.localDb.replays.slice(0, limit).map((r) => ({
+      replayId: r.replayId,
+      roomId: r.roomId,
+      mode: r.mode,
+      mapId: r.mapId,
+      isRanked: r.isRanked,
+      tournamentId: r.tournamentId,
+      arenaWidth: r.arenaWidth,
+      arenaHeight: r.arenaHeight,
+      durationSec: r.durationSec,
+      recordedAt: r.recordedAt,
+      winnerName: r.winnerName,
+      playerNames: r.playerNames,
+      frameCount: r.frameCount,
+    }));
+  }
+
+  async getReplay(replayId: string): Promise<MatchReplay | null> {
+    if (this.usePg && this.pgPool) {
+      const res = await this.pgPool.query('SELECT payload FROM match_replays WHERE replay_id = $1', [replayId]);
+      return res.rows.length > 0 ? (res.rows[0].payload as MatchReplay) : null;
+    }
+    return this.localDb.replays.find((r) => r.replayId === replayId) || null;
+  }
+
+  // Global Tournaments
+  async listTournaments(): Promise<GlobalTournament[]> {
+    if (this.usePg && this.pgPool) {
+      const res = await this.pgPool.query('SELECT payload FROM global_tournaments');
+      if (res.rows.length > 0) {
+        return res.rows.map((r: Record<string, any>) => r.payload as GlobalTournament);
+      }
+      const defaults = createDefaultTournaments();
+      for (const t of defaults) {
+        await this.saveTournament(t);
+      }
+      return defaults;
+    }
+    return this.localDb.tournaments;
+  }
+
+  async getTournament(tournamentId: string): Promise<GlobalTournament | null> {
+    const all = await this.listTournaments();
+    return all.find((t) => t.id === tournamentId) || null;
+  }
+
+  private async saveTournament(t: GlobalTournament): Promise<void> {
+    if (this.usePg && this.pgPool) {
+      await this.pgPool.query(
+        `INSERT INTO global_tournaments (tournament_id, payload, updated_at) VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (tournament_id) DO UPDATE SET payload=EXCLUDED.payload, updated_at=NOW()`,
+        [t.id, JSON.stringify(t)],
+      );
+      return;
+    }
+    const idx = this.localDb.tournaments.findIndex((x) => x.id === t.id);
+    if (idx >= 0) this.localDb.tournaments[idx] = t;
+    else this.localDb.tournaments.push(t);
+    this.saveLocal();
+  }
+
+  async joinTournament(tournamentId: string, profile: PlayerProfile): Promise<GlobalTournament | null> {
+    const t = await this.getTournament(tournamentId);
+    if (!t || t.status === 'completed') return null;
+    if (!t.entries.some((e) => e.playerId === profile.playerId)) {
+      if (t.entries.length >= t.maxPlayers) return t;
+      t.entries.push({
+        playerId: profile.playerId,
+        username: profile.username,
+        elo: profile.elo,
+        points: 0,
+        wins: 0,
+        matchesPlayed: 0,
+        bestScore: 0,
+        totalKills: 0,
+      });
+      await this.saveTournament(t);
+    }
+    return t;
+  }
+
+  async recordTournamentMatch(
+    tournamentId: string,
+    participants: Array<{ playerId: string; name: string; elo: number; score: number; kills: number; won: boolean }>,
+  ): Promise<GlobalTournament | null> {
+    const t = await this.getTournament(tournamentId);
+    if (!t) return null;
+    for (const p of participants) {
+      let entry = t.entries.find((e) => e.playerId === p.playerId);
+      if (!entry) {
+        entry = {
+          playerId: p.playerId,
+          username: p.name,
+          elo: p.elo,
+          points: 0,
+          wins: 0,
+          matchesPlayed: 0,
+          bestScore: 0,
+          totalKills: 0,
+        };
+        t.entries.push(entry);
+      }
+      entry.username = p.name;
+      entry.elo = p.elo;
+      entry.matchesPlayed += 1;
+      if (p.won) entry.wins += 1;
+      if (p.score > entry.bestScore) entry.bestScore = p.score;
+      entry.totalKills += p.kills;
+      entry.points += Math.round(p.score * 0.25 + p.kills * 35 + (p.won ? 150 : 25));
+    }
+    t.entries.sort((a, b) => b.points - a.points || b.bestScore - a.bestScore);
+    await this.saveTournament(t);
+    return t;
   }
 }

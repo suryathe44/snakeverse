@@ -12,6 +12,7 @@ import {
   type ClassicSpeed,
   type FoodItem,
   type GameModeId,
+  type GraphicsQuality,
   type MapId,
   type Obstacle,
   type PlayerProfile,
@@ -43,6 +44,7 @@ export interface SoloConfig {
 interface SoloCanvasProps {
   config: SoloConfig;
   profile: PlayerProfile;
+  quality?: GraphicsQuality;
   onExit: () => void;
   onSubmitResult: (result: {
     mode: GameModeId;
@@ -109,7 +111,7 @@ function buildClassicObstacles(preset: ClassicObstaclePreset, cells: number): Ar
   return obs;
 }
 
-export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit, onSubmitResult }) => {
+export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, quality = 'high', onExit, onSubmitResult }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [paused, setPaused] = useState(false);
   const [hud, setHud] = useState({
@@ -156,9 +158,11 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
     let lastFrameMs = performance.now();
     let animId = 0;
     let gameOver = false;
+    let shakePower = 0;
 
     const resize = () => {
-      const dpr = window.devicePixelRatio || 1;
+      const rawDpr = window.devicePixelRatio || 1;
+      const dpr = quality === 'low' ? 1 : quality === 'balanced' ? Math.min(rawDpr, 1.5) : rawDpr;
       canvas.width = Math.floor(window.innerWidth * dpr);
       canvas.height = Math.floor(window.innerHeight * dpr);
       canvas.style.width = `${window.innerWidth}px`;
@@ -298,7 +302,10 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
       if (gameOver) return;
       gameOver = true;
       if (won) soundEngine.playVictory();
-      else soundEngine.playCollision();
+      else {
+        soundEngine.playCollision();
+        shakePower = 14;
+      }
 
       const elapsedSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
       setHud((prev) => ({
@@ -478,6 +485,9 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
               apples += 1;
               const pts = eaten.kind === 'golden_apple' ? 50 : eaten.kind === 'normal' ? 10 : 25;
               score += pts;
+              const cellApprox = Math.max(14, Math.min(window.innerWidth - 40, window.innerHeight - 200) / cells);
+              particles.spawnBurst((nx + 0.5) * cellApprox, (ny + 0.5) * cellApprox, eaten.color, 10, 120, quality);
+              particles.spawnShockwave((nx + 0.5) * cellApprox, (ny + 0.5) * cellApprox, eaten.color, 34);
               soundEngine.playEat(eaten.kind === 'golden_apple');
 
               if (eaten.kind !== 'normal' && eaten.kind !== 'golden_apple') {
@@ -635,6 +645,9 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
       }
 
       particles.update(dt);
+      shakePower = Math.max(0, shakePower - 36 * dt);
+      const sx = shakePower > 0.2 ? (Math.random() - 0.5) * shakePower : 0;
+      const sy = shakePower > 0.2 ? (Math.random() - 0.5) * shakePower : 0;
 
       // Render Frame
       if (isGridMode) {
@@ -646,8 +659,8 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
         const bottomMargin = viewW < 768 ? 140 : 40;
         const boardPx = Math.max(240, Math.min(viewW - 40, viewH - topMargin - bottomMargin));
         const cellSize = boardPx / cells;
-        const offsetX = Math.round((viewW - boardPx) / 2);
-        const offsetY = Math.round(topMargin + (viewH - topMargin - bottomMargin - boardPx) / 2);
+        const offsetX = Math.round((viewW - boardPx) / 2 + sx);
+        const offsetY = Math.round(topMargin + (viewH - topMargin - bottomMargin - boardPx) / 2 + sy);
 
         ctx.save();
         ctx.translate(offsetX, offsetY);
@@ -677,7 +690,7 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
             pulsePhase: idx * 0.4,
           };
         });
-        drawObstacles(ctx, obsList, config.mapId, nowSec);
+        drawObstacles(ctx, obsList, config.mapId, nowSec, quality);
 
         // Grid Foods
         for (const f of gridFoods) {
@@ -696,6 +709,7 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
             },
             profile.selectedFoodSkin,
             nowSec,
+            quality,
           );
         }
 
@@ -742,7 +756,8 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
           boostCooldownUntil: 0,
           spawnTime: startMs,
         };
-        drawSnake(ctx, fakeSnake, true, nowMs, Math.max(8, cellSize * 0.44));
+        drawSnake(ctx, fakeSnake, true, nowMs, Math.max(8, cellSize * 0.44), quality);
+        particles.drawWorldParticles(ctx, quality);
 
         // Border glow
         ctx.strokeStyle = config.wrapWalls ? '#38bdf8' : theme.borderColor;
@@ -752,21 +767,21 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
         ctx.setLineDash([]);
         ctx.restore();
 
-        particles.drawAmbient(ctx, config.mapId, viewW, viewH, nowSec);
+        particles.drawAmbient(ctx, config.mapId, viewW, viewH, nowSec, quality);
       } else {
         // Infinite continuous arena render
         const head = infSegments[0];
-        const camX = head.x - viewW / 2;
-        const camY = head.y - viewH / 2;
-        drawArenaGridAndBorders(ctx, config.mapId, infArenaW, infArenaH, camX, camY, viewW, viewH);
-        particles.drawAmbient(ctx, config.mapId, viewW, viewH, nowSec);
+        const camX = head.x - viewW / 2 + sx;
+        const camY = head.y - viewH / 2 + sy;
+        drawArenaGridAndBorders(ctx, config.mapId, infArenaW, infArenaH, camX, camY, viewW, viewH, 60, quality);
+        particles.drawAmbient(ctx, config.mapId, viewW, viewH, nowSec, quality);
 
         ctx.save();
         ctx.translate(-camX, -camY);
-        drawObstacles(ctx, infObstacles, config.mapId, nowSec);
+        drawObstacles(ctx, infObstacles, config.mapId, nowSec, quality);
         for (const f of infFoods) {
           if (f.x < camX - 40 || f.x > camX + viewW + 40 || f.y < camY - 40 || f.y > camY + viewH + 40) continue;
-          drawFoodItem(ctx, f, profile.selectedFoodSkin, nowSec);
+          drawFoodItem(ctx, f, profile.selectedFoodSkin, nowSec, quality);
         }
         const infSnake: SnakeState = {
           id: profile.playerId,
@@ -799,8 +814,8 @@ export const SoloCanvas: React.FC<SoloCanvasProps> = ({ config, profile, onExit,
           boostCooldownUntil: 0,
           spawnTime: startMs,
         };
-        drawSnake(ctx, infSnake, true, nowMs, 13);
-        particles.drawWorldParticles(ctx);
+        drawSnake(ctx, infSnake, true, nowMs, 13, quality);
+        particles.drawWorldParticles(ctx, quality);
         ctx.restore();
 
         drawMinimap(ctx, viewW, viewH, infArenaW, infArenaH, [infSnake], profile.playerId);

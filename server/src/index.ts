@@ -9,7 +9,10 @@ import {
   SNAKE_SKINS,
   SNAKE_TRAILS,
   STATIC_CHALLENGES,
+  getCurrentSeason,
   getDailyChallenge,
+  getSeasonalChallenges,
+  type BotDifficulty,
   type GameModeId,
   type MapId,
   type MultiplayerModeId,
@@ -18,7 +21,7 @@ import {
   type SnakeCustomization,
   type TeamId,
 } from '@snakeverse/shared';
-import { StorageService } from './db/storage.js';
+import { StorageService, validateMatchSubmission } from './db/storage.js';
 import { RoomManager } from './game/RoomManager.js';
 
 const PORT = Number(process.env.PORT || 3001);
@@ -45,12 +48,30 @@ const roomManager = new RoomManager(
     io.to(roomId).emit('room:snapshot', snapshot);
   },
   async (payload) => {
-    for (const s of payload.snakes) {
-      if (s.isBot) continue;
+    if (payload.replay) {
+      await storage.saveReplay(payload.replay);
+    }
+
+    const humanSnakes = payload.snakes.filter((s) => !s.isBot);
+    if (payload.tournamentId && humanSnakes.length > 0) {
+      await storage.recordTournamentMatch(
+        payload.tournamentId,
+        humanSnakes.map((s) => ({
+          playerId: s.playerId,
+          name: s.name,
+          elo: s.elo,
+          score: s.score,
+          kills: s.kills,
+          won: s.won,
+        })),
+      );
+    }
+
+    for (const s of humanSnakes) {
       try {
         const result = await storage.recordMatchResult(s.playerId, s.name, {
           matchId: `${payload.roomId}-${Date.now()}-${s.playerId.slice(-4)}`,
-          mode: payload.mode,
+          mode: payload.isRanked ? 'ranked' : payload.tournamentId ? 'tournament' : payload.mode,
           mapId: payload.mapId,
           score: s.score,
           length: s.length,
@@ -59,8 +80,12 @@ const roomManager = new RoomManager(
           placement: s.placement,
           durationSec: s.durationSec,
           won: s.won,
+          isRanked: payload.isRanked,
+          eloDelta: s.eloDelta,
+          replayId: payload.replay?.replayId,
+          tournamentId: payload.tournamentId,
         });
-        // Push updated profile to connected socket if online
+
         for (const [sockId, pid] of socketToPlayer.entries()) {
           if (pid === s.playerId) {
             io.to(sockId).emit('profile:updated', result.profile);
@@ -73,11 +98,37 @@ const roomManager = new RoomManager(
     }
     roomManager.restartEndedRoom(payload.roomId);
   },
+  (room, matchedPlayers) => {
+    const snap = room.buildSnapshot();
+    for (const p of matchedPlayers) {
+      const sock = io.sockets.sockets.get(p.socketId);
+      if (sock) {
+        sock.join(room.roomId);
+        sock.emit('ranked:match_ready', { roomId: room.roomId, mode: room.mode });
+        sock.emit('room:joined', {
+          roomId: room.roomId,
+          roomCode: room.roomCode,
+          mode: room.mode,
+          mapId: room.mapId,
+          isHost: false,
+          snapshot: snap,
+        });
+      }
+    }
+  },
+  (socketId, status) => {
+    io.to(socketId).emit('ranked:queue_status', status);
+  },
 );
 
 // REST Endpoints
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, serverTime: Date.now(), rooms: roomManager.listPublicRooms().length });
+  res.json({
+    ok: true,
+    serverTime: Date.now(),
+    rooms: roomManager.listPublicRooms().length,
+    season: getCurrentSeason(),
+  });
 });
 
 app.get('/api/rooms', (_req, res) => {
@@ -86,9 +137,45 @@ app.get('/api/rooms', (_req, res) => {
 
 app.get('/api/challenges', (_req, res) => {
   res.json({
+    season: getCurrentSeason(),
     daily: getDailyChallenge(),
+    seasonal: getSeasonalChallenges(),
     challenges: STATIC_CHALLENGES,
   });
+});
+
+app.get('/api/replays', async (_req, res) => {
+  const replays = await storage.listReplays(20);
+  res.json({ replays });
+});
+
+app.get('/api/replays/:replayId', async (req, res) => {
+  const replay = await storage.getReplay(req.params.replayId);
+  if (!replay) {
+    res.status(404).json({ error: 'Replay not found' });
+    return;
+  }
+  res.json(replay);
+});
+
+app.get('/api/tournaments', async (_req, res) => {
+  const tournaments = await storage.listTournaments();
+  res.json({ tournaments });
+});
+
+app.post('/api/tournaments/:tournamentId/join', async (req, res) => {
+  const { playerId, username } = req.body as { playerId?: string; username?: string };
+  if (!playerId) {
+    res.status(400).json({ error: 'playerId is required' });
+    return;
+  }
+  const profile = await storage.getOrCreateProfile(playerId, username);
+  const tournament = await storage.joinTournament(req.params.tournamentId, profile);
+  if (!tournament) {
+    res.status(404).json({ error: 'Tournament not found or already completed' });
+    return;
+  }
+  res.json({ tournament });
 });
 
 app.get('/api/profile/:playerId', async (req, res) => {
@@ -170,17 +257,42 @@ app.post('/api/profile/:playerId/match-result', async (req, res) => {
     won: boolean;
     placement?: number;
   };
-  const safeScore = Math.max(0, Math.min(250000, Math.round(Number(body.score) || 0)));
-  const safeLength = Math.max(1, Math.min(2000, Math.round(Number(body.length) || 1)));
-  const result = await storage.recordMatchResult(req.params.playerId, body.username || 'Player', {
-    matchId: `solo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    mode: body.mode || 'classic',
+
+  // Competitive & Solo server-side validation
+  const mode = body.mode || 'classic';
+  if (mode === 'ranked' || mode === 'tournament') {
+    res.status(403).json({ error: 'Ranked and Tournament scores can only be recorded by authoritative match rooms.' });
+    return;
+  }
+
+  const safeScore = Math.round(Number(body.score) || 0);
+  const safeLength = Math.round(Number(body.length) || 1);
+  const safeKills = Math.round(Number(body.kills) || 0);
+  const safeDuration = Math.round(Number(body.durationSec) || 1);
+
+  const check = validateMatchSubmission({
+    mode,
     mapId: body.mapId || 'classic-grid',
     score: safeScore,
     length: safeLength,
-    kills: Math.max(0, Math.round(Number(body.kills) || 0)),
+    kills: safeKills,
+    durationSec: safeDuration,
+    foodEaten: body.foodEaten,
+  });
+  if (!check.valid) {
+    res.status(400).json({ error: check.reason });
+    return;
+  }
+
+  const result = await storage.recordMatchResult(req.params.playerId, body.username || 'Player', {
+    matchId: `solo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    mode,
+    mapId: body.mapId || 'classic-grid',
+    score: safeScore,
+    length: safeLength,
+    kills: safeKills,
     foodEaten: Math.max(0, Math.round(Number(body.foodEaten) || 0)),
-    durationSec: Math.max(1, Math.round(Number(body.durationSec) || 1)),
+    durationSec: safeDuration,
     won: Boolean(body.won),
     placement: body.placement,
   });
@@ -212,7 +324,6 @@ io.on('connection', (socket) => {
     const profile = await storage.getOrCreateProfile(payload.playerId, payload.username);
     socket.emit('profile:updated', profile);
 
-    // Reconnection check
     const activeRoom = roomManager.getPlayerRoom(payload.playerId);
     if (activeRoom) {
       socket.join(activeRoom.roomId);
@@ -223,7 +334,7 @@ io.on('connection', (socket) => {
         customPrimaryColor: profile.customPrimaryColor,
         customSecondaryColor: profile.customSecondaryColor,
       };
-      activeRoom.addOrReconnectPlayer(payload.playerId, profile.username, custom, socket.id);
+      activeRoom.addOrReconnectPlayer(payload.playerId, profile.username, custom, socket.id, false, false, undefined, profile.elo);
       socket.emit('room:joined', {
         roomId: activeRoom.roomId,
         roomCode: activeRoom.roomCode,
@@ -237,6 +348,95 @@ io.on('connection', (socket) => {
   });
 
   socket.on(
+    'ranked:join_queue',
+    async (payload: { playerId: string; username: string; mode: MultiplayerModeId }) => {
+      if (!payload?.playerId) return;
+      const profile = await storage.getOrCreateProfile(payload.playerId, payload.username);
+      socketToPlayer.set(socket.id, payload.playerId);
+
+      const prevRoom = roomManager.getPlayerRoom(payload.playerId);
+      if (prevRoom) {
+        socket.leave(prevRoom.roomId);
+        prevRoom.removePlayer(payload.playerId);
+        roomManager.clearPlayerRoom(payload.playerId);
+      }
+
+      const custom: SnakeCustomization = {
+        skinId: profile.selectedSkin,
+        trailId: profile.selectedTrail,
+        foodSkinId: profile.selectedFoodSkin,
+        customPrimaryColor: profile.customPrimaryColor,
+        customSecondaryColor: profile.customSecondaryColor,
+      };
+
+      const status = roomManager.joinRankedQueue({
+        playerId: payload.playerId,
+        username: profile.username,
+        elo: profile.elo,
+        mode: payload.mode || 'arena',
+        customization: custom,
+        socketId: socket.id,
+        joinedAt: Date.now(),
+      });
+      socket.emit('ranked:queue_status', status);
+    },
+  );
+
+  socket.on('ranked:leave_queue', (payload: { playerId: string }) => {
+    if (!payload?.playerId) return;
+    roomManager.leaveRankedQueue(payload.playerId);
+    socket.emit('ranked:queue_status', {
+      queued: false,
+      mode: 'arena',
+      queueSize: 0,
+      waitSec: 0,
+      elo: 1000,
+      eloWindow: 150,
+    });
+  });
+
+  socket.on(
+    'tournament:join_match',
+    async (payload: { playerId: string; username: string; tournamentId: string }) => {
+      const tournament = await storage.getTournament(payload.tournamentId);
+      if (!tournament || tournament.status !== 'active') {
+        socket.emit('room:error', { message: 'Tournament is not currently active.' });
+        return;
+      }
+      const profile = await storage.getOrCreateProfile(payload.playerId, payload.username);
+      await storage.joinTournament(tournament.id, profile);
+      socketToPlayer.set(socket.id, payload.playerId);
+
+      const prevRoom = roomManager.getPlayerRoom(payload.playerId);
+      if (prevRoom) {
+        socket.leave(prevRoom.roomId);
+        prevRoom.removePlayer(payload.playerId);
+      }
+
+      const room = roomManager.findOrCreateTournamentRoom(tournament);
+      roomManager.setPlayerRoom(payload.playerId, room.roomId);
+      socket.join(room.roomId);
+
+      const custom: SnakeCustomization = {
+        skinId: profile.selectedSkin,
+        trailId: profile.selectedTrail,
+        foodSkinId: profile.selectedFoodSkin,
+        customPrimaryColor: profile.customPrimaryColor,
+        customSecondaryColor: profile.customSecondaryColor,
+      };
+      room.addOrReconnectPlayer(payload.playerId, profile.username, custom, socket.id, false, false, undefined, profile.elo);
+      socket.emit('room:joined', {
+        roomId: room.roomId,
+        roomCode: room.roomCode,
+        mode: room.mode,
+        mapId: room.mapId,
+        isHost: false,
+        snapshot: room.buildSnapshot(),
+      });
+    },
+  );
+
+  socket.on(
     'matchmaking:join',
     async (payload: {
       playerId: string;
@@ -244,20 +444,26 @@ io.on('connection', (socket) => {
       mode: MultiplayerModeId;
       mapId?: MapId;
       allowBots?: boolean;
+      botDifficulty?: BotDifficulty;
       team?: TeamId;
       spectate?: boolean;
     }) => {
       const profile = await storage.getOrCreateProfile(payload.playerId, payload.username);
       socketToPlayer.set(socket.id, payload.playerId);
+      roomManager.leaveRankedQueue(payload.playerId);
 
-      // Leave previous room cleanly
       const prevRoom = roomManager.getPlayerRoom(payload.playerId);
       if (prevRoom) {
         socket.leave(prevRoom.roomId);
         prevRoom.removePlayer(payload.playerId);
       }
 
-      const room = roomManager.findOrCreatePublicRoom(payload.mode, payload.mapId, Boolean(payload.allowBots));
+      const room = roomManager.findOrCreatePublicRoom(
+        payload.mode,
+        payload.mapId,
+        Boolean(payload.allowBots),
+        payload.botDifficulty || 'medium',
+      );
       roomManager.setPlayerRoom(payload.playerId, room.roomId);
       socket.join(room.roomId);
 
@@ -276,6 +482,7 @@ io.on('connection', (socket) => {
         false,
         Boolean(payload.spectate),
         payload.team,
+        profile.elo,
       );
 
       socket.emit('room:joined', {
@@ -298,6 +505,7 @@ io.on('connection', (socket) => {
     }) => {
       const profile = await storage.getOrCreateProfile(payload.playerId, payload.username);
       socketToPlayer.set(socket.id, payload.playerId);
+      roomManager.leaveRankedQueue(payload.playerId);
 
       const prevRoom = roomManager.getPlayerRoom(payload.playerId);
       if (prevRoom) {
@@ -316,6 +524,7 @@ io.on('connection', (socket) => {
           isPrivate: true,
           allowBots: Boolean(payload.settings.allowBots),
           botCount: payload.settings.allowBots ? Math.min(10, payload.settings.botCount || 4) : 0,
+          botDifficulty: payload.settings.botDifficulty || 'medium',
           matchDurationSec: payload.settings.matchDurationSec || 180,
           roomName: payload.settings.roomName || `${profile.username}'s Room`,
         },
@@ -332,7 +541,7 @@ io.on('connection', (socket) => {
         customPrimaryColor: profile.customPrimaryColor,
         customSecondaryColor: profile.customSecondaryColor,
       };
-      room.addOrReconnectPlayer(payload.playerId, profile.username, custom, socket.id);
+      room.addOrReconnectPlayer(payload.playerId, profile.username, custom, socket.id, false, false, undefined, profile.elo);
       room.startLoop();
 
       socket.emit('room:joined', {
@@ -357,6 +566,7 @@ io.on('connection', (socket) => {
 
       const profile = await storage.getOrCreateProfile(payload.playerId, payload.username);
       socketToPlayer.set(socket.id, payload.playerId);
+      roomManager.leaveRankedQueue(payload.playerId);
 
       const prevRoom = roomManager.getPlayerRoom(payload.playerId);
       if (prevRoom && prevRoom.roomId !== room.roomId) {
@@ -381,10 +591,12 @@ io.on('connection', (socket) => {
         socket.id,
         false,
         Boolean(payload.spectate),
+        undefined,
+        profile.elo,
       );
       if (!snake && !payload.spectate) {
         socket.emit('room:error', { message: 'Room is full. Joining as spectator.' });
-        room.addOrReconnectPlayer(payload.playerId, profile.username, custom, socket.id, false, true);
+        room.addOrReconnectPlayer(payload.playerId, profile.username, custom, socket.id, false, true, undefined, profile.elo);
       }
 
       socket.emit('room:joined', {
@@ -425,6 +637,8 @@ io.on('connection', (socket) => {
         socket.id,
         false,
         Boolean(payload.spectate),
+        undefined,
+        profile.elo,
       );
 
       socket.emit('room:joined', {
@@ -446,7 +660,18 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('room:save_replay', async (payload: { roomId: string }) => {
+    const room = roomManager.getRoom(payload.roomId);
+    if (!room) return;
+    const replay = room.exportReplay();
+    if (replay) {
+      await storage.saveReplay(replay);
+      socket.emit('replay:saved', { replayId: replay.replayId });
+    }
+  });
+
   socket.on('room:leave', (payload: { playerId: string }) => {
+    roomManager.leaveRankedQueue(payload.playerId);
     const room = roomManager.getPlayerRoom(payload.playerId);
     if (room) {
       socket.leave(room.roomId);
@@ -486,6 +711,7 @@ io.on('connection', (socket) => {
     const playerId = socketToPlayer.get(socket.id);
     socketToPlayer.delete(socket.id);
     if (playerId) {
+      roomManager.leaveRankedQueue(playerId);
       const room = roomManager.getPlayerRoom(playerId);
       if (room) {
         room.markDisconnected(playerId);

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ACHIEVEMENTS,
   FOOD_SKINS,
@@ -6,8 +6,11 @@ import {
   MISSIONS,
   SNAKE_SKINS,
   SNAKE_TRAILS,
+  getRankTierInfo,
   type GlobalLeaderboardRow,
+  type GlobalTournament,
   type MapId,
+  type MatchReplayMeta,
   type PlayerProfile,
 } from '@snakeverse/shared';
 import { soundEngine } from '../audio/soundEngine';
@@ -267,7 +270,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
 
       {tab === 'global' ? (
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          {['all', 'classic', 'arena', 'battle_royale', 'team', 'infinite', 'challenge'].map((m) => (
+          {['all', 'ranked', 'tournament', 'classic', 'arena', 'battle_royale', 'team', 'infinite', 'challenge'].map((m) => (
             <button
               key={m}
               className={modeFilter === m ? 'btn-pink' : 'btn-secondary'}
@@ -305,12 +308,13 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
         </div>
       )}
 
-      <div className="glass-panel" style={{ borderRadius: 16, overflow: 'hidden' }}>
-        <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
+      <div className="glass-panel" style={{ borderRadius: 16, overflowX: 'auto' }}>
+        <table style={{ width: '100%', minWidth: 520, borderCollapse: 'collapse', textAlign: 'left', fontSize: 13 }}>
           <thead>
             <tr style={{ background: 'rgba(255,255,255,0.05)', color: '#94a3b8' }}>
               <th style={{ padding: 12 }}>RANK</th>
               <th style={{ padding: 12 }}>PLAYER</th>
+              <th style={{ padding: 12 }}>ELO</th>
               <th style={{ padding: 12 }}>MODE</th>
               <th style={{ padding: 12 }}>MAP</th>
               <th style={{ padding: 12 }}>KILLS</th>
@@ -320,23 +324,29 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
           <tbody>
             {rows.length === 0 ? (
               <tr>
-                <td colSpan={6} style={{ padding: 24, textAlign: 'center', color: '#94a3b8' }}>
+                <td colSpan={7} style={{ padding: 24, textAlign: 'center', color: '#94a3b8' }}>
                   No recorded scores yet. Complete a match to claim #1!
                 </td>
               </tr>
             ) : (
-              rows.map((r, i) => (
-                <tr key={`${r.playerId}-${r.achievedAt}-${i}`} style={{ borderTop: '1px solid rgba(255,255,255,0.06)' }}>
-                  <td className="font-display" style={{ padding: 12, color: i < 3 ? '#fee440' : '#cbd5e1' }}>#{i + 1}</td>
-                  <td style={{ padding: 12, fontWeight: 600 }}>
-                    {r.username} <span style={{ color: '#94a3b8', fontSize: 11 }}>Lv.{r.level}</span>
-                  </td>
-                  <td style={{ padding: 12, textTransform: 'uppercase', fontSize: 11, color: '#00f5d4' }}>{r.mode}</td>
-                  <td style={{ padding: 12, fontSize: 12, color: '#cbd5e1' }}>{r.mapId}</td>
-                  <td style={{ padding: 12 }}>{r.kills}</td>
-                  <td className="font-display" style={{ padding: 12, color: '#4ade80', fontWeight: 700 }}>{r.score}</td>
-                </tr>
-              ))
+              rows.map((r, i) => {
+                const rankInfo = getRankTierInfo(r.elo ?? 1000);
+                return (
+                  <tr key={`${r.playerId}-${r.achievedAt}-${i}`} style={{ borderTop: '1px solid rgba(255,255,255,0.06)' }}>
+                    <td className="font-display" style={{ padding: 12, color: i < 3 ? '#fee440' : '#cbd5e1' }}>#{i + 1}</td>
+                    <td style={{ padding: 12, fontWeight: 600 }}>
+                      {r.username} <span style={{ color: '#94a3b8', fontSize: 11 }}>Lv.{r.level}</span>
+                    </td>
+                    <td style={{ padding: 12, fontSize: 12, color: rankInfo.color }}>
+                      {rankInfo.badge} {r.elo ?? 1000}
+                    </td>
+                    <td style={{ padding: 12, textTransform: 'uppercase', fontSize: 11, color: '#00f5d4' }}>{r.mode}</td>
+                    <td style={{ padding: 12, fontSize: 12, color: '#cbd5e1' }}>{r.mapId}</td>
+                    <td style={{ padding: 12 }}>{r.kills}</td>
+                    <td className="font-display" style={{ padding: 12, color: '#4ade80', fontWeight: 700 }}>{r.score}</td>
+                  </tr>
+                );
+              })
             )}
           </tbody>
         </table>
@@ -347,26 +357,41 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
 
 interface ProfileViewProps {
   profile: PlayerProfile;
+  replays: MatchReplayMeta[];
   onUpdateUsername: (name: string) => Promise<void>;
+  onWatchReplay: (replayId: string) => void;
 }
 
-export const ProfileView: React.FC<ProfileViewProps> = ({ profile, onUpdateUsername }) => {
+export const ProfileView: React.FC<ProfileViewProps> = ({ profile, replays, onUpdateUsername, onWatchReplay }) => {
   const [nameInput, setNameInput] = useState(profile.username);
+  useEffect(() => {
+    setNameInput(profile.username);
+  }, [profile.username]);
   const xpPct = Math.min(100, Math.round((profile.xp / Math.max(1, profile.xpToNext)) * 100));
+  const rankInfo = getRankTierInfo(profile.elo ?? 1000);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
       <div className="neon-card" style={{ padding: 20, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 16 }}>
         <div>
           <div style={{ fontSize: 11, color: '#94a3b8' }}>PLAYER ID: {profile.playerId}</div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6 }}>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginTop: 6, flexWrap: 'wrap' }}>
             <input value={nameInput} onChange={(e) => setNameInput(e.target.value)} maxLength={18} />
             <button className="btn-primary" style={{ padding: '9px 14px', fontSize: 12 }} onClick={() => onUpdateUsername(nameInput)}>
               SAVE NAME
             </button>
           </div>
         </div>
-        <div style={{ minWidth: 240, flex: 1, maxWidth: 360 }}>
+        <div className="neon-card" style={{ padding: '10px 16px', borderColor: rankInfo.color }}>
+          <div style={{ fontSize: 10, color: '#94a3b8' }}>COMPETITIVE RANK</div>
+          <div className="font-display" style={{ fontSize: 18, color: rankInfo.color, fontWeight: 800 }}>
+            {rankInfo.badge} {rankInfo.tier} • {profile.elo ?? 1000} ELO
+          </div>
+          <div style={{ fontSize: 11, color: '#cbd5e1' }}>
+            Ranked Wins: {profile.rankedWins ?? 0} / {profile.rankedMatches ?? 0}
+          </div>
+        </div>
+        <div style={{ minWidth: 220, flex: 1, maxWidth: 320 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, marginBottom: 6 }}>
             <span className="font-display" style={{ color: '#00f5d4' }}>LEVEL {profile.level}</span>
             <span>{profile.xp} / {profile.xpToNext} XP</span>
@@ -448,19 +473,131 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ profile, onUpdateUsern
           </div>
 
           <div className="font-display" style={{ fontSize: 12, color: '#94a3b8', marginBottom: 8 }}>RECENT MATCHES</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 16 }}>
             {profile.matchHistory.slice(0, 5).map((h) => (
-              <div key={h.matchId} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, padding: '6px 8px', background: 'rgba(255,255,255,0.03)', borderRadius: 8 }}>
+              <div key={h.matchId} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, padding: '6px 8px', background: 'rgba(255,255,255,0.03)', borderRadius: 8, gap: 8 }}>
                 <span>{h.mode.toUpperCase()} • {h.mapId}</span>
-                <span style={{ color: '#00f5d4' }}>{h.score} pts (+{h.xpEarned} XP)</span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span style={{ color: '#00f5d4' }}>{h.score} pts (+{h.xpEarned} XP)</span>
+                  {h.replayId && (
+                    <button className="btn-secondary" style={{ padding: '3px 8px', fontSize: 10 }} onClick={() => onWatchReplay(h.replayId!)}>
+                      Replay
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
+          </div>
+
+          <div className="font-display" style={{ fontSize: 12, color: '#f72585', marginBottom: 8 }}>RECORDED MATCH REPLAYS</div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {replays.length === 0 ? (
+              <div style={{ fontSize: 12, color: '#94a3b8' }}>Play a multiplayer match to record a replay!</div>
+            ) : (
+              replays.slice(0, 6).map((rep) => (
+                <div key={rep.replayId} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, padding: '7px 10px', background: 'rgba(255,255,255,0.04)', borderRadius: 8, gap: 8 }}>
+                  <div>
+                    <div style={{ fontWeight: 700 }}>{rep.mode.toUpperCase()} • {rep.mapId}</div>
+                    <div style={{ fontSize: 11, color: '#94a3b8' }}>
+                      {rep.durationSec}s • {rep.playerNames.slice(0, 3).join(', ')}
+                    </div>
+                  </div>
+                  <button className="btn-pink" style={{ padding: '5px 10px', fontSize: 11 }} onClick={() => onWatchReplay(rep.replayId)}>
+                    WATCH
+                  </button>
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>
     </div>
   );
 };
+
+interface TournamentsViewProps {
+  profile: PlayerProfile;
+  tournaments: GlobalTournament[];
+  onRegister: (tournamentId: string) => Promise<void>;
+  onPlayTournament: (tournamentId: string) => void;
+}
+
+export const TournamentsView: React.FC<TournamentsViewProps> = ({
+  profile,
+  tournaments,
+  onRegister,
+  onPlayTournament,
+}) => (
+  <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+    <div>
+      <h2 className="font-display" style={{ margin: 0, fontSize: 24, color: '#c084fc' }}>GLOBAL TOURNAMENTS</h2>
+      <p style={{ margin: '4px 0 0', color: '#94a3b8', fontSize: 13 }}>
+        Server-validated competitive tournaments. Register and compete for top standings and prize pools!
+      </p>
+    </div>
+
+    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 310px), 1fr))', gap: 16 }}>
+      {tournaments.map((t) => {
+        const registered = t.entries.some((e) => e.playerId === profile.playerId);
+        return (
+          <div key={t.id} className="glass-panel" style={{ padding: 20, borderRadius: 18, display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <span
+                style={{
+                  fontSize: 10,
+                  padding: '3px 10px',
+                  borderRadius: 999,
+                  background: t.status === 'active' ? 'rgba(74,222,128,0.16)' : 'rgba(250,204,21,0.16)',
+                  color: t.status === 'active' ? '#4ade80' : '#facc15',
+                  fontWeight: 800,
+                }}
+              >
+                {t.status.toUpperCase()}
+              </span>
+              <span style={{ fontSize: 12, color: '#fee440', fontWeight: 700 }}>
+                Prize: {t.prizeCoins} 🪙 + {t.prizeXp} XP
+              </span>
+            </div>
+
+            <div>
+              <h3 className="font-display" style={{ margin: '4px 0', fontSize: 17 }}>{t.title}</h3>
+              <p style={{ margin: 0, fontSize: 12, color: '#cbd5e1' }}>{t.description}</p>
+            </div>
+
+            <div style={{ fontSize: 12, color: '#94a3b8' }}>
+              Mode: <strong style={{ color: '#00f5d4' }}>{t.mode.toUpperCase()}</strong> • Map: {t.mapId} • Entrants: {t.entries.length}/{t.maxPlayers}
+            </div>
+
+            {t.entries.length > 0 && (
+              <div className="neon-card" style={{ padding: 10 }}>
+                <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 6 }}>TOP STANDINGS</div>
+                {t.entries.slice(0, 4).map((e, idx) => (
+                  <div key={e.playerId} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, padding: '2px 0' }}>
+                    <span>#{idx + 1} {e.username}</span>
+                    <strong style={{ color: '#00f5d4' }}>{e.points} pts</strong>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: 10, marginTop: 'auto' }}>
+              {!registered && t.status !== 'completed' && (
+                <button className="btn-secondary" style={{ flex: 1 }} onClick={() => onRegister(t.id)}>
+                  REGISTER
+                </button>
+              )}
+              {t.status === 'active' && (
+                <button className="btn-primary" style={{ flex: 1 }} onClick={() => onPlayTournament(t.id)}>
+                  PLAY MATCH
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  </div>
+);
 
 export const MapSelectorGrid: React.FC<{ selected: MapId; onSelect: (id: MapId) => void }> = ({ selected, onSelect }) => (
   <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(150px, 1fr))', gap: 10 }}>

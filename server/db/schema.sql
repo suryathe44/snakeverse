@@ -1,10 +1,14 @@
--- SNAKEVERSE PostgreSQL Schema
+-- SNAKEVERSE PostgreSQL Schema (v2 - Ranked ELO, Replays, Tournaments)
 CREATE TABLE IF NOT EXISTS players (
   player_id TEXT PRIMARY KEY,
   username TEXT NOT NULL,
   level INTEGER NOT NULL DEFAULT 1,
   xp INTEGER NOT NULL DEFAULT 0,
   coins INTEGER NOT NULL DEFAULT 100,
+  elo INTEGER NOT NULL DEFAULT 1000,
+  rank_tier TEXT NOT NULL DEFAULT 'Bronze',
+  ranked_wins INTEGER NOT NULL DEFAULT 0,
+  ranked_matches INTEGER NOT NULL DEFAULT 0,
   selected_skin TEXT NOT NULL DEFAULT 'cyber-neon',
   selected_trail TEXT NOT NULL DEFAULT 'neon-pulse',
   selected_food_skin TEXT NOT NULL DEFAULT 'energy-orb',
@@ -21,6 +25,11 @@ CREATE TABLE IF NOT EXISTS players (
   stats JSONB NOT NULL DEFAULT '{"gamesPlayed":0,"wins":0,"totalKills":0,"totalFoodEaten":0,"bestClassicScore":0,"bestArenaScore":0,"bestInfiniteScore":0,"bestBattleRoyaleRank":null,"totalPlayTimeSec":0}'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE players ADD COLUMN IF NOT EXISTS elo INTEGER NOT NULL DEFAULT 1000;
+ALTER TABLE players ADD COLUMN IF NOT EXISTS rank_tier TEXT NOT NULL DEFAULT 'Bronze';
+ALTER TABLE players ADD COLUMN IF NOT EXISTS ranked_wins INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE players ADD COLUMN IF NOT EXISTS ranked_matches INTEGER NOT NULL DEFAULT 0;
 
 CREATE TABLE IF NOT EXISTS leaderboard_entries (
   id SERIAL PRIMARY KEY,
@@ -53,3 +62,16 @@ CREATE TABLE IF NOT EXISTS match_history (
 );
 
 CREATE INDEX IF NOT EXISTS idx_match_history_player ON match_history (player_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS match_replays (
+  replay_id TEXT PRIMARY KEY,
+  meta JSONB NOT NULL,
+  payload JSONB NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS global_tournaments (
+  tournament_id TEXT PRIMARY KEY,
+  payload JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

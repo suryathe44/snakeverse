@@ -2,6 +2,8 @@ export * from './types.js';
 export * from './catalog.js';
 export * from './maps.js';
 export * from './challenges.js';
+export * from './elo.js';
+export * from './seasons.js';
 
 export function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));

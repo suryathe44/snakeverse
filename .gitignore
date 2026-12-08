@@ -5,3 +5,6 @@ server/data/
 .env.*
 *.log
 .DS_Store
+*.zip
+crazygames-upload/
+marketing-assets/
